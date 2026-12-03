@@ -265,10 +265,10 @@ describe("match / case on an int", () => {
                 export function f( n: int ): int {
                     let x = 0;
                     match n {
-                        when 0: { x = 10; }
-                        when 1: { x = 20; }
+                        when 0: x = 10;
+                        when 1: x = 20;
                         when 2: { x = 30; }
-                        else { x = 40; }
+                        else x = 40;
                     }
                     return x + 1;
                 }
@@ -285,10 +285,10 @@ describe("match / case on an int", () => {
                     while( rest > 0 ) {
                         const digit = rest % 4;
                         match digit {
-                            when 0: { sum = sum + 1; }
-                            when 1: { sum = sum + 10; }
-                            when 2: { sum = sum + 100; }
-                            else { sum = sum + 1000; }
+                            when 0: sum = sum + 1;
+                            when 1: sum = sum + 10;
+                            when 2: sum = sum + 100;
+                            else sum = sum + 1000;
                         }
                         rest = rest / 4;
                     }
@@ -542,5 +542,76 @@ describe("`fail` as the arm of an expression", () => {
         `);
         expect( errors.length ).toBe( 1 );
         expect( errors[0] ).toContain("Type 'int' is not assignable to type 'bytes'.");
+    });
+});
+
+describe("one statement, with its `;`, as the body of an `if`, of an `else` or of a `when`", () => {
+
+    test("an assignment needs no braces", async () => {
+        const f = await compileFn(`
+            export function f( n: int ): int {
+                let x = 0;
+                if( n == 0 ) x = 10; else x = 20;
+                if( n == 5 ) x += 1;
+                if( n == 6 ) x++; else x--;
+                return x;
+            }
+        `);
+        expect([ 0, 1, 5, 6 ].map( n => call( f, n ) )).toEqual([ 9n, 19n, 20n, 21n ]);
+    });
+
+    test("nor does `fail` with a message, nor `trace`", async () => {
+        const f = await compileFn(`
+            export function f( n: int ): int {
+                let x = 0;
+                match n {
+                    when 0: trace "zero";
+                    when 1: fail "one";
+                    when 2: x = 2;
+                    else x = 3;
+                }
+                if( n == 7 ) fail "seven"; else x = x + 10;
+                if( n == 8 ) trace x; else trace "not eight";
+                return x;
+            }
+        `);
+        expect([ 0, 1, 2, 3, 7, 8 ].map( n => call( f, n ) )).toEqual([ 10n, "fail", 12n, 13n, "fail", 13n ]);
+    });
+
+    test("an `else` goes with the nearest `if`", async () => {
+        const f = await compileFn(`
+            export function f( n: int ): int {
+                let x = 0;
+                if( n > 0 ) if( n > 10 ) x = 2; else x = 1;
+                return x;
+            }
+        `);
+        expect([ -5, 0, 3, 50 ].map( n => call( f, n ) )).toEqual([ 0n, 0n, 1n, 2n ]);
+    });
+
+    test("a block reads the same with or without the `;`", async () => {
+        const withSemicolons = await compileFn(`
+            export function f( n: int ): int {
+                let x = 0;
+                x = 10;
+                trace x;
+                x = x + n;
+                if( x > 100 ) { fail "too much"; }
+                return x;
+            }
+        `);
+        const without = await compileFn(`
+            export function f( n: int ): int {
+                let x = 0
+                x = 10
+                trace x
+                x = x + n
+                if( x > 100 ) { fail "too much" }
+                return x
+            }
+        `);
+        expect( showUPLC( withSemicolons ) ).toBe( showUPLC( without ) );
+        expect( call( withSemicolons, 3 ) ).toBe( 13n );
+        expect( call( withSemicolons, 300 ) ).toBe("fail");
     });
 });

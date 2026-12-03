@@ -3918,6 +3918,10 @@ export class Parser extends DiagnosticEmitter
                 // if( isAssignmentToken( nextToken ) )
                 // {
                     statement = this.parseAssignmentStatement();
+                    // the `;` that ends it: left there, it was one more (empty) statement, which a
+                    // block takes and what follows the body of an `if` or of a `when` does not
+                    // (`if( c ) x = 1; else x = 2;` was "Statement expected.")
+                    if( statement ) tn.skip( Token.Semicolon ); // if any
                     break;
                 // }
                 // else fall through to default
@@ -4598,7 +4602,10 @@ export class Parser extends DiagnosticEmitter
         const expr = this.parseExpr();
         if( !expr ) return undefined;
 
-        return new FailStmt( expr, tn.range( startPos, tn.pos ) );
+        const range = tn.range( startPos, tn.pos );
+        // the `;` that ends it (see the assignment in `parseStatement`): `when None{}: fail "none";`
+        tn.skip( Token.Semicolon ); // if any
+        return new FailStmt( expr, range );
     }
 
     parseTraceStatement(): TraceStmt | undefined
@@ -4614,7 +4621,10 @@ export class Parser extends DiagnosticEmitter
             tn.range()
         );
 
-        return new TraceStmt( expr, tn.range( startPos, tn.pos ) );
+        const range = tn.range( startPos, tn.pos );
+        // the `;` that ends it (see the assignment in `parseStatement`): `when 0: trace "zero";`
+        tn.skip( Token.Semicolon ); // if any
+        return new TraceStmt( expr, range );
     }
 
     /**
