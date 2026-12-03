@@ -322,5 +322,10 @@
   "A bare identifier cannot be the key of a map literal. Write '({0}): value' to use the value of the variable as the key.": 30212,
   "A {0} holds plain values, and '{1}' is a runtime struct, which has no data encoding. Declare it as a 'data struct', or keep such values in a recursive runtime struct.": 30213,
 
+  "An integer pattern matches a value of type 'int'; this value is of type '{0}'.": 30214,
+  "A value of type 'int' is matched by integer literals ('when 0:' in a 'match' statement, 'is 0 =>' in a 'case' expression).": 30215,
+  "The integer {0} is already matched by an earlier case.": 30216,
+  "Integer patterns cannot cover every integer: add an 'else' case.": 30217,
+
   "Dev was too lazy to add a prooper error message. Something went wrong": 42069
 }

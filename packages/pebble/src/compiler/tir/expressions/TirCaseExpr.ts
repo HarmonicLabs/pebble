@@ -4,7 +4,9 @@ import { prettyIRInline, prettyIRText } from "../../../IR";
 import { IRApp, _ir_apps } from "../../../IR/IRNodes/IRApp";
 import { IRCase } from "../../../IR/IRNodes/IRCase";
 import { IRConst } from "../../../IR/IRNodes/IRConst";
+import { IRDelayed } from "../../../IR/IRNodes/IRDelayed";
 import { IRError } from "../../../IR/IRNodes/IRError";
+import { IRForced } from "../../../IR/IRNodes/IRForced";
 import { IRFunc } from "../../../IR/IRNodes/IRFunc";
 import { IRLetted } from "../../../IR/IRNodes/IRLetted";
 import { IRNative } from "../../../IR/IRNodes/IRNative";
@@ -22,6 +24,7 @@ import { TirDataOptT } from "../types/TirNativeType/native/Optional/data";
 import { TirSopOptT } from "../types/TirNativeType/native/Optional/sop";
 import { TirDataStructType, TirSoPStructType } from "../types/TirStructType";
 import { TirEnumType } from "../types/TirEnumType";
+import { TirIntT } from "../types/TirNativeType/native/int";
 import { TirType } from "../types/TirType";
 import { getUnaliased } from "../types/utils/getUnaliased";
 import { ITirExpr } from "./ITirExpr";
@@ -129,6 +132,9 @@ export class TirCaseExpr
 
         if( matchExprType instanceof TirEnumType )
         return this._enumToIR( matchExprType, ctx );
+
+        if( matchExprType instanceof TirIntT )
+        return this._intToIR( ctx );
 
         console.error( this );
         throw new Error(
@@ -263,6 +269,144 @@ export class TirCaseExpr
         return branches.length > 0
             ? this._withFailRange( new IRCase( this.matchExpr.toIR( ctx ), branches ), dropped )
             : new IRError();
+    }
+
+    /**
+     * `case` / `match` over an `int`: the arms are integer literals, the `else` arm takes every
+     * other integer.
+     *
+     * UPLC's `case` takes the integer `n` as it takes the constructor of index `n` with no
+     * fields. So arms on integers close to each other are the branches of one table,
+     *
+     *     case n [ body_0, body_1, ..., body_highest ]
+     *
+     * which is one step whatever `n` is, where comparing takes one `equalsInteger` per arm:
+     *
+     * - an integer in the table that no arm names runs the `else` arm;
+     * - `case` fails for an `n` that is negative or past the last branch. When the `else` arm
+     *   does nothing but fail, that is the `else` arm, and the table is all there is. When it
+     *   does something, `n` is checked to be in the table first, and the `else` arm takes the
+     *   rest;
+     * - a table that would not start near 0 (`is 48 => ... is 57 =>`), or with negative
+     *   integers, is indexed by the distance from the lowest of them;
+     * - integers too far apart for a table (`maxIntCaseTableLength`) are compared one by one, in
+     *   the order of the arms; and so are one or two arms with an `else` arm that does
+     *   something, which the check of the range would cost more than (`MIN_ARMS_OF_CHECKED_TABLE`).
+     */
+    private _intToIR( ctx: ToIRTermCtx ): IRTerm
+    {
+        const elseIR: IRTerm = this.wildcardCase?.body.toIR( ctx ) ?? new IRError();
+        const arms = this.cases.map( ({ pattern, body }) => ({
+            value: intOfCasePattern( pattern ),
+            ir: body.toIR( ctx )
+        }));
+        const scrutinee = this.matchExpr.toIR( ctx );
+
+        if( arms.length === 0 ) return elseIR;
+
+        let lowest = arms[0].value;
+        let highest = arms[0].value;
+        for( const { value } of arms )
+        {
+            if( value < lowest ) lowest = value;
+            if( value > highest ) highest = value;
+        }
+
+        const maxLength = BigInt( maxIntCaseTableLength( arms.length ) );
+        // indexing by the integer itself costs nothing: by its distance from the lowest only
+        // when the table would not fit otherwise
+        const base = lowest >= 0n && highest < maxLength ? 0n : lowest;
+        const length = highest - base + 1n;
+
+        // the `else` arm only fails, and so does `case` for an integer with no branch
+        const elseOnlyFails = elseIR instanceof IRError;
+
+        if(
+            length > maxLength
+            || ( !elseOnlyFails && arms.length < MIN_ARMS_OF_CHECKED_TABLE )
+        ) return this._intChainToIR( scrutinee, arms, elseIR );
+
+        const index: IRTerm = base === 0n
+            ? scrutinee
+            : _ir_apps( IRNative.subtractInteger, scrutinee, IRConst.int( base ) );
+
+        const armOfSlot = new Map<number, IRTerm>();
+        for( const { value, ir } of arms ) armOfSlot.set( Number( value - base ), ir );
+        const nSlots = Number( length );
+        const nGaps = nSlots - arms.length;
+
+        // no check of the range: the table is all there is. Every arm keeps its branch, also
+        // one that only fails, so that a missing branch is always the `else` arm
+        if( elseOnlyFails )
+        {
+            const branches: IRTerm[] = new Array( nSlots );
+            // CLONE per slot: IR nodes are single-parent (in-place mutation)
+            for( let i = 0; i < nSlots; i++ ) branches[i] = armOfSlot.get( i ) ?? elseIR.clone();
+
+            const caseIR = new IRCase( index, branches );
+            // sourcemaps: failing there is the `else` arm failing, with the trace removed from it
+            const failRange = failRangeOfDropped( [ elseIR ], this.range );
+            if( failRange !== undefined ) irMeta( caseIR ).failRange = failRange;
+            prependTracePoints( caseIR, tracePointsOfDropped([{ term: elseIR, branch: -1 }]) );
+            return caseIR;
+        }
+
+        // the `else` arm is written once for what is out of the table, and once per integer in
+        // the table with no arm: more than once, it is one delayed term, forced where it runs
+        const shareElse = nGaps > 0 && !( elseIR instanceof IRConst || elseIR instanceof IRVar );
+        const elseSym = Symbol("caseElse");
+        let elseWritten = false;
+        const elseArm = (): IRTerm => {
+            if( shareElse ) return new IRForced( new IRVar( elseSym ) );
+            if( !elseWritten ) { elseWritten = true; return elseIR; }
+            return elseIR.clone();
+        };
+
+        // the index is read three times
+        const bindIndex = !( index instanceof IRVar );
+        const indexSym = Symbol("caseIndex");
+        const indexVar = (): IRTerm => bindIndex ? new IRVar( indexSym ) : index.clone();
+
+        const branches: IRTerm[] = new Array( nSlots );
+        for( let i = 0; i < nSlots; i++ ) branches[i] = armOfSlot.get( i ) ?? elseArm();
+
+        const inTable = _ir_lazyIfThenElse(
+            _ir_apps( IRNative.lessThanEqualInteger, IRConst.int( 0 ), indexVar() ),
+            _ir_apps( IRNative.lessThanInteger, indexVar(), IRConst.int( nSlots ) ),
+            IRConst.bool( false )
+        );
+
+        let result: IRTerm = _ir_lazyIfThenElse(
+            inTable,
+            new IRCase( indexVar(), branches ),
+            elseArm()
+        );
+        if( bindIndex ) result = _ir_let_sym( indexSym, index, result );
+        if( shareElse ) result = _ir_let_sym( elseSym, new IRDelayed( elseIR ), result );
+        return result;
+    }
+
+    /** `_intToIR` for integers too far apart for a table: `n == a ? body_a : n == b ? body_b : ... : else` */
+    private _intChainToIR(
+        scrutinee: IRTerm,
+        arms: { value: bigint, ir: IRTerm }[],
+        elseIR: IRTerm
+    ): IRTerm
+    {
+        const bindScrutinee = !( scrutinee instanceof IRVar );
+        const scrutineeSym = Symbol("caseInt");
+        const scrutineeVar = (): IRTerm => bindScrutinee ? new IRVar( scrutineeSym ) : scrutinee.clone();
+
+        let result: IRTerm = elseIR;
+        for( let i = arms.length - 1; i >= 0; i-- )
+        {
+            result = _ir_lazyIfThenElse(
+                _ir_apps( IRNative.equalsInteger, scrutineeVar(), IRConst.int( arms[i].value ) ),
+                arms[i].ir,
+                result
+            );
+        }
+        return bindScrutinee ? _ir_let_sym( scrutineeSym, scrutinee, result ) : result;
     }
 
     private _sopStructToIR(
@@ -559,6 +703,48 @@ export type TirCasePattern
     // | TirSingleDeconstructVarDecl
     // | TirArrayLikeDeconstr
     ;
+
+/**
+ * The pattern of an arm that matches one integer (`when 3:`, `is 3 =>`).
+ *
+ * As the member of an enum is the constructor of its name, with no fields, an integer is the
+ * constructor named by its decimal digits: every pass that walks patterns takes it as it is.
+ */
+export function tirIntCasePattern( value: bigint, type: TirType, range: SourceRange ): TirNamedDeconstructVarDecl
+{
+    return new TirNamedDeconstructVarDecl(
+        value.toString(),
+        new Map(),
+        undefined,
+        type,
+        undefined,
+        true,
+        range
+        // no `constrNameRange`: tools take what is there for the name of a type
+    );
+}
+
+/** the integer a `tirIntCasePattern` matches */
+function intOfCasePattern( pattern: TirCasePattern ): bigint
+{
+    return BigInt( pattern.constrName );
+}
+
+/**
+ * A table of branches over an `int` has one slot for every integer from the lowest to the
+ * highest that an arm names: past this many slots for `arms` arms, the integers are too far
+ * apart, and are compared one by one.
+ */
+function maxIntCaseTableLength( arms: number ): number
+{
+    return 4 * arms + 4;
+}
+
+/**
+ * With an `else` arm that does something, a table is behind a check of the range: two
+ * comparisons, whatever the integer. Fewer arms than this cost less compared one by one.
+ */
+const MIN_ARMS_OF_CHECKED_TABLE = 3;
 
 export class TirCaseMatcher
     implements HasSourceRange

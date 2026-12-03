@@ -3315,6 +3315,42 @@ export class Parser extends DiagnosticEmitter
         return call;
     }
 
+    /**
+     * The integer literal an arm of a `match` or of a `case` over an `int` matches
+     * (`when 3:`, `is 0x0f =>`, `when -1:`): `undefined`, and nothing consumed, when what
+     * follows is not one.
+     *
+     * Only a literal: what a pattern names has to be known when compiling, to build the
+     * branch table.
+     */
+    private _tryParseIntPattern(): LitIntExpr | undefined
+    {
+        const tn = this.tn;
+
+        const first = tn.peek();
+        if( first !== Token.IntegerLiteral && first !== Token.Minus ) return undefined;
+
+        const state = tn.mark();
+        tn.next();
+        const startPos = tn.tokenPos;
+
+        const negative = first === Token.Minus;
+        if( negative )
+        {
+            // a `-` that is not the sign of a literal: not an integer pattern
+            if( tn.peek() !== Token.IntegerLiteral )
+            {
+                tn.reset( state );
+                return undefined;
+            }
+            tn.next();
+        }
+
+        const value = tn.readInteger();
+        tn.checkForIdentifierStartAfterNumericLiteral();
+        return new LitIntExpr( negative ? -value : value, tn.range( startPos, tn.pos ) );
+    }
+
     parseCaseExpr(): CaseExpr | undefined
     {
         const tn = this.tn;
@@ -3338,12 +3374,13 @@ export class Parser extends DiagnosticEmitter
         {
             const startPos = tn.tokenPos;
 
-            const matcher = this._parseVarDecl( CommonFlags.Const );
+            // `is 3 =>`: an integer literal, for a case on an `int`
+            const matcher = this._tryParseIntPattern() ?? this._parseVarDecl( CommonFlags.Const );
             if( !matcher ) return undefined;
 
             // SimpleVarDecl patterns are validated by the AstCompiler, which
             // has type info (enum-member promotion vs invalid catch-all).
-            if( matcher.initExpr || matcher.type )
+            if( !( matcher instanceof LitIntExpr ) && ( matcher.initExpr || matcher.type ) )
             return this.error(
                 DiagnosticCode.Patterns_may_not_have_initializers_or_explicit_types,
                 matcher.initExpr ? matcher.initExpr.range : matcher.type!.range
@@ -4472,7 +4509,8 @@ export class Parser extends DiagnosticEmitter
             }
 
             // const startPos = tn.pos;
-            const pattern = this._parseVarDecl( CommonFlags.Const, true );
+            // `when 3:`: an integer literal, for a match on an `int`
+            const pattern = this._tryParseIntPattern() ?? this._parseVarDecl( CommonFlags.Const, true );
 
             if( !pattern )
             return this.error(

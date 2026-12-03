@@ -1,20 +1,25 @@
 import { Identifier } from "../../../../ast/nodes/common/Identifier";
+import { LitIntExpr } from "../../../../ast/nodes/expr/litteral/LitIntExpr";
 import { ParentesizedExpr } from "../../../../ast/nodes/expr/ParentesizedExpr";
 import { PebbleExpr } from "../../../../ast/nodes/expr/PebbleExpr";
 import { ArrayLikeDeconstr } from "../../../../ast/nodes/statements/declarations/VarDecl/ArrayLikeDeconstr";
 import { NamedDeconstructVarDecl } from "../../../../ast/nodes/statements/declarations/VarDecl/NamedDeconstructVarDecl";
 import { SimpleVarDecl } from "../../../../ast/nodes/statements/declarations/VarDecl/SimpleVarDecl";
 import { SingleDeconstructVarDecl } from "../../../../ast/nodes/statements/declarations/VarDecl/SingleDeconstructVarDecl";
-import { MatchStmt, MatchStmtCase } from "../../../../ast/nodes/statements/MatchStmt";
+import { MatchStmt, MatchStmtCase, MatchStmtElseCase } from "../../../../ast/nodes/statements/MatchStmt";
 import { DiagnosticCode } from "../../../../diagnostics/diagnosticMessages.generated";
+import { tirIntCasePattern } from "../../../tir/expressions/TirCaseExpr";
+import { TirExpr } from "../../../tir/expressions/TirExpr";
 import { TirMatchStmt, TirMatchStmtCase, TirMatchStmtWildcardCase } from "../../../tir/statements/TirMatchStmt";
 import { TirNamedDeconstructVarDecl } from "../../../tir/statements/TirVarDecl/TirNamedDeconstructVarDecl";
 import { TirDataT } from "../../../tir/types/TirNativeType/native/data";
+import { TirIntT } from "../../../tir/types/TirNativeType/native/int";
 import { TirDataOptT } from "../../../tir/types/TirNativeType/native/Optional/data";
 import { TirSopOptT } from "../../../tir/types/TirNativeType/native/Optional/sop";
 import { isTirStructType, TirDataStructType, TirSoPStructType } from "../../../tir/types/TirStructType";
 import { TirEnumType } from "../../../tir/types/TirEnumType";
 import { getDeconstructableType, DeconstructableTirType } from "../../../tir/types/utils/getDeconstructableType";
+import { getUnaliased } from "../../../tir/types/utils/getUnaliased";
 import { AstCompilationCtx } from "../../AstCompilationCtx";
 import { wrapManyStatements } from "../../utils/wrapManyStatementsOrReturnSame";
 import { _compileExpr } from "../exprs/_compileExpr";
@@ -42,6 +47,11 @@ export function _compileMatchStmt(
     if( !matchExpr ) return undefined;
 
     const matchExprType = matchExpr.type;
+
+    // a match on an `int`: the arms are integer literals (`when 3:`)
+    if( getUnaliased( matchExprType ) instanceof TirIntT )
+    return _compileIntMatchStmt( ctx, stmt, matchExpr );
+
     const deconstructableType = getDeconstructableType( matchExprType );
     if( !deconstructableType ) return ctx.error(
         DiagnosticCode.A_value_of_type_0_cannot_be_deconstructed,
@@ -106,21 +116,8 @@ export function _compileMatchStmt(
     let wildcardCase: TirMatchStmtWildcardCase | undefined = undefined;
     if( stmt.elseCase )
     {
-        const matchCase = stmt.elseCase;
-        const branchCtx = ctx.newBranchChildScope();
-        branchCtx.scope.range = matchCase.range;
-        const branchBody = wrapManyStatements(
-            _compileStatement(
-                branchCtx,
-                matchCase.body
-            ),
-            matchCase.body.range
-        );
-        if( !branchBody ) return undefined;
-        wildcardCase = new TirMatchStmtWildcardCase(
-            branchBody,
-            matchCase.range
-        );
+        wildcardCase = _compileMatchStmtElseCase( ctx, stmt.elseCase );
+        if( !wildcardCase ) return undefined;
     }
 
     if( !wildcardCase && cases.length < totalCtors )
@@ -138,6 +135,90 @@ export function _compileMatchStmt(
         stmt.range
     ) ];
 }
+
+function _compileMatchStmtElseCase(
+    ctx: AstCompilationCtx,
+    elseCase: MatchStmtElseCase
+): TirMatchStmtWildcardCase | undefined
+{
+    const branchCtx = ctx.newBranchChildScope();
+    branchCtx.scope.range = elseCase.range;
+    const branchBody = wrapManyStatements(
+        _compileStatement(
+            branchCtx,
+            elseCase.body
+        ),
+        elseCase.body.range
+    );
+    if( !branchBody ) return undefined;
+    return new TirMatchStmtWildcardCase(
+        branchBody,
+        elseCase.range
+    );
+}
+
+/**
+ * `match` on an `int`: every arm names an integer literal (`when 3:`), each at most once.
+ *
+ * No list of literals covers every integer, so the `else` arm is not optional: what the
+ * statement does for the others has to be written (`else fail;` when they must not come).
+ */
+function _compileIntMatchStmt(
+    ctx: AstCompilationCtx,
+    stmt: MatchStmt,
+    matchExpr: TirExpr
+): [ TirMatchStmt ] | undefined
+{
+    if( stmt.cases.length === 0 ) return ctx.error(
+        DiagnosticCode.A_match_statement_must_have_at_least_one_case,
+        stmt.range
+    );
+
+    const matched = new Set<bigint>();
+    const cases: TirMatchStmtCase[] = [];
+    for( const matchCase of stmt.cases )
+    {
+        const pattern = matchCase.pattern;
+        if(!( pattern instanceof LitIntExpr )) return ctx.error(
+            DiagnosticCode.A_value_of_type_int_is_matched_by_integer_literals_when_0_in_a_match_statement_is_0_in_a_case_expression,
+            pattern.range
+        );
+        if( matched.has( pattern.integer ) ) return ctx.error(
+            DiagnosticCode.The_integer_0_is_already_matched_by_an_earlier_case,
+            pattern.range, pattern.integer.toString()
+        );
+        matched.add( pattern.integer );
+
+        const branchCtx = ctx.newBranchChildScope();
+        branchCtx.scope.range = matchCase.range;
+        const branchBody = wrapManyStatements(
+            _compileStatement( branchCtx, matchCase.body ),
+            matchCase.body.range
+        );
+        if( !branchBody ) return undefined;
+
+        cases.push( new TirMatchStmtCase(
+            tirIntCasePattern( pattern.integer, matchExpr.type, pattern.range ),
+            branchBody,
+            matchCase.range
+        ));
+    }
+
+    if( !stmt.elseCase ) return ctx.error(
+        DiagnosticCode.Integer_patterns_cannot_cover_every_integer_add_an_else_case,
+        stmt.range
+    );
+    const wildcardCase = _compileMatchStmtElseCase( ctx, stmt.elseCase );
+    if( !wildcardCase ) return undefined;
+
+    return [ new TirMatchStmt(
+        matchExpr,
+        cases,
+        wildcardCase,
+        stmt.range
+    ) ];
+}
+
 export function _compileTirMatchStmtCase(
     ctx: AstCompilationCtx,
     matchCase: MatchStmtCase,
@@ -151,6 +232,12 @@ export function _compileTirMatchStmtCase(
     if( !pattern ) return undefined;
     //*/
     const pattern = matchCase.pattern;
+
+    // `when 3:` on a value that is not an `int`
+    if( pattern instanceof LitIntExpr ) return ctx.error(
+        DiagnosticCode.An_integer_pattern_matches_a_value_of_type_int_this_value_is_of_type_0,
+        pattern.range, deconstructableType.toString()
+    );
 
     // Nested deconstruct patterns (`when W{ i: A{ x } }`) parse but the
     // arm-body codegen does not bind the inner variables (audit BUG 33).
@@ -206,7 +293,7 @@ export function _compileTirMatchStmtCase(
         }
         return ctx.error(
             DiagnosticCode.The_argument_of_a_match_statement_branch_must_be_deconstructed,
-            matchCase.pattern.range
+            pattern.range
         );
     }
     else if( pattern instanceof NamedDeconstructVarDecl ) {
@@ -385,7 +472,7 @@ export function _compileTirMatchStmtCase(
         // else if( deconstructableType instanceof TirLinearMapT )
         else return ctx.error(
             DiagnosticCode.A_value_of_type_0_cannot_be_deconstructed_by_named_object,
-            matchCase.pattern.range, deconstructableType.toString()
+            pattern.range, deconstructableType.toString()
         )
     }
     else if( pattern instanceof SingleDeconstructVarDecl )
@@ -393,13 +480,13 @@ export function _compileTirMatchStmtCase(
         if( !isTirStructType( deconstructableType ) )
         return ctx.error(
             DiagnosticCode.A_value_of_type_0_cannot_be_deconstructed_as_unnamed_object,
-            matchCase.pattern.range, deconstructableType.toString()
+            pattern.range, deconstructableType.toString()
         );
 
         if( deconstructableType.constructors.length !== 1 )
         return ctx.error(
             DiagnosticCode.A_value_of_type_0_has_multiple_constructors,
-            matchCase.pattern.range, deconstructableType.toString()
+            pattern.range, deconstructableType.toString()
         );
 
         const branchCtx = ctx.newBranchChildScope();
@@ -415,7 +502,7 @@ export function _compileTirMatchStmtCase(
         if(!( branchArg instanceof TirNamedDeconstructVarDecl )) {
             return ctx.error(
                 DiagnosticCode.Not_implemented_0,
-                matchCase.pattern.range, 
+                pattern.range, 
                 "only structs supported for now, sorry!"
             );
         }
@@ -449,7 +536,7 @@ export function _compileTirMatchStmtCase(
             || deconstructableType instanceof TirLinearMapT
         )) return ctx.error(
             DiagnosticCode.A_value_of_type_0_cannot_be_deconstructed_as_an_array,
-            matchCase.pattern.range, deconstructableType.toString()
+            pattern.range, deconstructableType.toString()
         );
 
         const branchCtx = ctx.newBranchChildScope();

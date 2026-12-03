@@ -1,6 +1,7 @@
 import { SourceRange } from "../../Source/SourceRange";
 import { VarDecl } from "./declarations/VarDecl/VarDecl";
 import { PebbleExpr } from "../expr/PebbleExpr";
+import { LitIntExpr } from "../expr/litteral/LitIntExpr";
 import { HasSourceRange } from "../HasSourceRange";
 import { BodyStmt } from "./PebbleStmt";
 import { BlockStmt } from "./BlockStmt";
@@ -16,11 +17,17 @@ export class MatchStmt
     ) {}
 }
 
+/**
+ * what a `when` arm matches: a deconstruction (`when Some{ value }:`, `when Apple:`)
+ * or, on an `int`, an integer literal (`when 3:`)
+ */
+export type MatchStmtPattern = VarDecl | LitIntExpr;
+
 export class MatchStmtCase
     implements HasSourceRange
 {
     constructor(
-        readonly pattern: VarDecl,
+        readonly pattern: MatchStmtPattern,
         public body: BodyStmt,
         readonly range: SourceRange,
     ) {}

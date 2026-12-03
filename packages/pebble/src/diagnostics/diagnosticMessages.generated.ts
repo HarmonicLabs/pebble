@@ -309,6 +309,10 @@ export enum DiagnosticCode {
     A_map_literal_is_not_assignable_to_0 = 30211,
     A_bare_identifier_cannot_be_the_key_of_a_map_literal_Write_0_value_to_use_the_value_of_the_variable_as_the_key = 30212,
     A_0_holds_plain_values_and_1_is_a_runtime_struct_which_has_no_data_encoding_Declare_it_as_a_data_struct_or_keep_such_values_in_a_recursive_runtime_struct = 30213,
+    An_integer_pattern_matches_a_value_of_type_int_this_value_is_of_type_0 = 30214,
+    A_value_of_type_int_is_matched_by_integer_literals_when_0_in_a_match_statement_is_0_in_a_case_expression = 30215,
+    The_integer_0_is_already_matched_by_an_earlier_case = 30216,
+    Integer_patterns_cannot_cover_every_integer_add_an_else_case = 30217,
     Dev_was_too_lazy_to_add_a_prooper_error_message_Something_went_wrong = 42069
 }
 
@@ -622,6 +626,10 @@ export function diagnosticCodeToString(code: DiagnosticCode): string {
         case 30211: return "A map literal is not assignable to {0}.";
         case 30212: return "A bare identifier cannot be the key of a map literal. Write '({0}): value' to use the value of the variable as the key.";
         case 30213: return "A {0} holds plain values, and '{1}' is a runtime struct, which has no data encoding. Declare it as a 'data struct', or keep such values in a recursive runtime struct.";
+        case 30214: return "An integer pattern matches a value of type 'int'; this value is of type '{0}'.";
+        case 30215: return "A value of type 'int' is matched by integer literals ('when 0:' in a 'match' statement, 'is 0 =>' in a 'case' expression).";
+        case 30216: return "The integer {0} is already matched by an earlier case.";
+        case 30217: return "Integer patterns cannot cover every integer: add an 'else' case.";
         case 42069: return "Dev was too lazy to add a prooper error message. Something went wrong";
         default: return "";
     }

@@ -2,6 +2,7 @@ import { SourceRange } from "../../Source/SourceRange";
 import { VarDecl } from "../statements/declarations/VarDecl/VarDecl";
 import { HasSourceRange } from "../HasSourceRange";
 import { PebbleExpr } from "./PebbleExpr";
+import { LitIntExpr } from "./litteral/LitIntExpr";
 
 export class CaseExpr
     implements HasSourceRange
@@ -14,11 +15,17 @@ export class CaseExpr
     ) {}
 }
 
+/**
+ * what an `is` arm matches: a deconstruction (`is Some{ value } =>`, `is Apple =>`)
+ * or, on an `int`, an integer literal (`is 3 =>`)
+ */
+export type CaseExprPattern = VarDecl | LitIntExpr;
+
 export class CaseExprMatcher
     implements HasSourceRange
 {
     constructor(
-        readonly pattern: VarDecl,
+        readonly pattern: CaseExprPattern,
         public body: PebbleExpr,
         readonly range: SourceRange,
     ) {}

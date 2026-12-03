@@ -3,14 +3,20 @@ import { SourceRange } from "../../../../ast/Source/SourceRange";
 import { ParentesizedExpr } from "../../../../ast/nodes/expr/ParentesizedExpr";
 import { PebbleExpr } from "../../../../ast/nodes/expr/PebbleExpr";
 import { CaseExpr, CaseExprMatcher, CaseWildcardMatcher } from "../../../../ast/nodes/expr/CaseExpr";
+import { LitIntExpr } from "../../../../ast/nodes/expr/litteral/LitIntExpr";
 import { NamedDeconstructVarDecl as AstNamedDeconstructVarDecl } from "../../../../ast/nodes/statements/declarations/VarDecl/NamedDeconstructVarDecl";
 import { SimpleVarDecl as AstSimpleVarDecl } from "../../../../ast/nodes/statements/declarations/VarDecl/SimpleVarDecl";
 import { DiagnosticCode } from "../../../../diagnostics/diagnosticMessages.generated";
-import { TirCaseExpr, TirCaseMatcher, TirWildcardCaseMatcher } from "../../../tir/expressions/TirCaseExpr";
+import { TirCaseExpr, TirCaseMatcher, TirWildcardCaseMatcher, tirIntCasePattern } from "../../../tir/expressions/TirCaseExpr";
+import { TirExpr } from "../../../tir/expressions/TirExpr";
+import { TirFailExpr } from "../../../tir/expressions/TirFailExpr";
+import { TirLitFailExpr } from "../../../tir/expressions/litteral/TirLitFailExpr";
 import { TirNamedDeconstructVarDecl } from "../../../tir/statements/TirVarDecl/TirNamedDeconstructVarDecl";
 import { TirSimpleVarDecl } from "../../../tir/statements/TirVarDecl/TirSimpleVarDecl";
 import { TirDataStructType, TirSoPStructType } from "../../../tir/types/TirStructType";
 import { TirEnumType, getEnumType } from "../../../tir/types/TirEnumType";
+import { TirIntT } from "../../../tir/types/TirNativeType/native/int";
+import { getUnaliased } from "../../../tir/types/utils/getUnaliased";
 import { TirType } from "../../../tir/types/TirType";
 import { canAssignTo, getStructType, joinTypes } from "../../../tir/types/utils/canAssignTo";
 import { fitToType } from "../../utils/fitToType";
@@ -42,6 +48,31 @@ export function _compileCaseExpr(
     ) as TirCaseMatcher[]; // we early return in case of undefined so this is safe
     if( cases.some( c => !c ) ) return undefined;
 
+    // a case on an `int`: the arms are integer literals (`is 3 =>`), each at
+    // most once, and no list of them covers every integer
+    const isIntCase = getUnaliased( matchExpr.type ) instanceof TirIntT;
+    if( isIntCase )
+    {
+        const matched = new Set<bigint>();
+        for( const branch of expr.cases )
+        {
+            const value = ( branch.pattern as LitIntExpr ).integer; // checked by `_compileCaseExprMatcher`
+            if( matched.has( value ) ) return ctx.error(
+                DiagnosticCode.The_integer_0_is_already_matched_by_an_earlier_case,
+                branch.pattern.range, value.toString()
+            );
+            matched.add( value );
+        }
+        if( !expr.wildcardCase ) return ctx.error(
+            DiagnosticCode.Integer_patterns_cannot_cover_every_integer_add_an_else_case,
+            expr.range
+        );
+    }
+
+    // an arm that is `fail` has no value: it takes no part in the type of the
+    // expression, and is a failure of that type once the type is known
+    const valueArms = cases.filter( c => !_isFailArm( c.body ) );
+
     // BUG 29: with a type hint present each arm was already checked against
     // it; WITHOUT a hint the whole expression used to silently take arm 0's
     // type and never check the rest. Join the arm types instead, so
@@ -51,18 +82,18 @@ export function _compileCaseExpr(
     {
         returnType = typeHint;
     }
-    else
+    else if( valueArms.length > 0 )
     {
-        returnType = joinTypes( cases.map( c => c.body.type ) );
-        if( !returnType && cases.length > 0 ) return ctx.error(
+        returnType = joinTypes( valueArms.map( c => c.body.type ) );
+        if( !returnType ) return ctx.error(
             DiagnosticCode.Type_0_is_not_assignable_to_type_1,
-            cases[1]?.body.range ?? cases[0].body.range,
-            ( cases[1] ?? cases[0] ).body.type.toString(),
-            cases[0].body.type.toString()
+            valueArms[1]?.body.range ?? valueArms[0].body.range,
+            ( valueArms[1] ?? valueArms[0] ).body.type.toString(),
+            valueArms[0].body.type.toString()
         );
         // every arm is a value of the joined type (an arm of the other
         // `Optional` encoding joins, and is converted here)
-        if( returnType ) for( const c of cases )
+        for( const c of valueArms )
         {
             const fitted = fitToType( c.body, returnType );
             if( !fitted ) return ctx.error(
@@ -72,10 +103,6 @@ export function _compileCaseExpr(
             c.body = fitted;
         }
     }
-    if( !returnType ) return ctx.error(
-        DiagnosticCode.Cannot_infer_return_type_Try_to_make_the_type_explicit,
-        expr.range
-    );
 
     // BUG 28: a `case` EXPRESSION with no wildcard must cover every
     // constructor of the scrutinee, exactly as the `match` STATEMENT already
@@ -95,21 +122,29 @@ export function _compileCaseExpr(
         }
     }
 
-    if( !expr.wildcardCase )
-    return new TirCaseExpr(
-        matchExpr,
-        cases,
-        undefined,
-        returnType,
+    let wildcardCase: TirWildcardCaseMatcher | undefined = undefined;
+    if( expr.wildcardCase )
+    {
+        wildcardCase = _compileCaseWildcardMatcher(
+            ctx,
+            expr.wildcardCase,
+            returnType
+        );
+        if( !wildcardCase ) return undefined;
+
+        // every `is` arm fails: the expression is of the type of its `else` arm
+        if( !returnType && !_isFailArm( wildcardCase.body ) ) returnType = wildcardCase.body.type;
+    }
+
+    if( !returnType ) return ctx.error(
+        DiagnosticCode.Cannot_infer_return_type_Try_to_make_the_type_explicit,
         expr.range
     );
 
-    const wildcardCase = _compileCaseWildcardMatcher(
-        ctx,
-        expr.wildcardCase,
-        returnType
-    );
-    if( !wildcardCase ) return undefined;
+    for( const arm of wildcardCase ? [ ...cases, wildcardCase ] : cases )
+    {
+        if( _isFailArm( arm.body ) ) arm.body = new TirFailExpr( undefined, returnType, arm.body.range );
+    }
 
     return new TirCaseExpr(
         matchExpr,
@@ -120,6 +155,34 @@ export function _compileCaseExpr(
     );
 }
 
+/** `fail` standing as the value of an arm: the arm fails, whatever the type of the expression */
+function _isFailArm( body: TirExpr ): body is TirLitFailExpr
+{
+    return body instanceof TirLitFailExpr;
+}
+
+/**
+ * The value of an arm, as a value of the type of the expression when that is known
+ * already (`returnTypeHint`); `fail` is left as it is: see `_isFailArm`.
+ */
+function _compileArmBody(
+    ctx: AstCompilationCtx,
+    armBody: PebbleExpr,
+    returnTypeHint: TirType | undefined
+): TirExpr | undefined
+{
+    const compiledBody = _compileExpr( ctx, armBody, returnTypeHint );
+    if( !compiledBody ) return undefined;
+    if( _isFailArm( compiledBody ) ) return compiledBody;
+
+    const body = returnTypeHint ? fitToType( compiledBody, returnTypeHint ) : compiledBody;
+    if( !body ) return ctx.error(
+        DiagnosticCode.Type_0_is_not_assignable_to_type_1,
+        armBody.range, compiledBody.type.toString(), returnTypeHint!.toString()
+    );
+    return body;
+}
+
 export function _compileCaseExprMatcher(
     ctx: AstCompilationCtx,
     matcher: CaseExprMatcher,
@@ -128,10 +191,33 @@ export function _compileCaseExprMatcher(
     matchedVarName?: string
 ): TirCaseMatcher | undefined
 {
+    const astPattern = matcher.pattern;
+
+    // a case on an `int`: `is 3 =>`
+    if( getUnaliased( patternType ) instanceof TirIntT )
+    {
+        if(!( astPattern instanceof LitIntExpr )) return ctx.error(
+            DiagnosticCode.A_value_of_type_int_is_matched_by_integer_literals_when_0_in_a_match_statement_is_0_in_a_case_expression,
+            astPattern.range
+        );
+
+        const body = _compileArmBody( ctx, matcher.body, returnTypeHint );
+        if( !body ) return undefined;
+
+        return new TirCaseMatcher(
+            tirIntCasePattern( astPattern.integer, patternType, astPattern.range ),
+            body,
+            matcher.range
+        );
+    }
+    if( astPattern instanceof LitIntExpr ) return ctx.error(
+        DiagnosticCode.An_integer_pattern_matches_a_value_of_type_int_this_value_is_of_type_0,
+        astPattern.range, patternType.toString()
+    );
+
     const enumType = getEnumType( patternType );
     if( enumType )
     {
-        const astPattern = matcher.pattern;
         let memberName: string | undefined;
         let patternRange = astPattern.range;
         let ctorNameRange = astPattern.range;
@@ -161,13 +247,8 @@ export function _compileCaseExprMatcher(
             ctorNameRange, memberName, enumType.toString()
         );
 
-        const compiledBody = _compileExpr( ctx, matcher.body, returnTypeHint );
-        if( !compiledBody ) return undefined;
-        const body = returnTypeHint ? fitToType( compiledBody, returnTypeHint ) : compiledBody;
-        if( !body ) return ctx.error(
-            DiagnosticCode.Type_0_is_not_assignable_to_type_1,
-            matcher.body.range, compiledBody.type.toString(), returnTypeHint!.toString()
-        );
+        const body = _compileArmBody( ctx, matcher.body, returnTypeHint );
+        if( !body ) return undefined;
 
         return new TirCaseMatcher(
             new TirNamedDeconstructVarDecl(
@@ -190,7 +271,7 @@ export function _compileCaseExprMatcher(
     // "variable not found"). Emit one clear diagnostic pointing at the
     // supported workaround instead (audit BUG 33): destructure the field,
     // then `case`/`match` on it.
-    const nestedRange = _nestedPatternRange( matcher.pattern );
+    const nestedRange = _nestedPatternRange( astPattern );
     if( nestedRange ) return ctx.error(
         DiagnosticCode.Not_implemented_0,
         nestedRange,
@@ -205,7 +286,7 @@ export function _compileCaseExprMatcher(
     const armCtx = ctx.newBranchChildScope();
     armCtx.scope.range = matcher.range;
 
-    const pattern = _compileVarDecl( armCtx, matcher.pattern, patternType );
+    const pattern = _compileVarDecl( armCtx, astPattern, patternType );
     if( !pattern ) return undefined;
 
     if( pattern instanceof TirSimpleVarDecl ) return ctx.error(
@@ -244,13 +325,8 @@ export function _compileCaseExprMatcher(
         }
     }
 
-    const compiledBody = _compileExpr( bodyCtx, matcher.body, returnTypeHint );
-    if( !compiledBody ) return undefined;
-    const body = returnTypeHint ? fitToType( compiledBody, returnTypeHint ) : compiledBody;
-    if( !body ) return ctx.error(
-        DiagnosticCode.Type_0_is_not_assignable_to_type_1,
-        matcher.body.range, compiledBody.type.toString(), returnTypeHint!.toString()
-    );
+    const body = _compileArmBody( bodyCtx, matcher.body, returnTypeHint );
+    if( !body ) return undefined;
 
     if(!(
         pattern instanceof TirNamedDeconstructVarDecl
@@ -272,14 +348,9 @@ function _compileCaseWildcardMatcher(
     returnTypeHint: TirType | undefined
 ): TirWildcardCaseMatcher | undefined
 {
-    const compiledBody = _compileExpr( ctx, wildcardCase.body, returnTypeHint );
-    if( !compiledBody ) return undefined;
     // an arm like the others: a value of the expression's type
-    const bodyExpr = returnTypeHint ? fitToType( compiledBody, returnTypeHint ) : compiledBody;
-    if( !bodyExpr ) return ctx.error(
-        DiagnosticCode.Type_0_is_not_assignable_to_type_1,
-        wildcardCase.body.range, compiledBody.type.toString(), returnTypeHint!.toString()
-    );
+    const bodyExpr = _compileArmBody( ctx, wildcardCase.body, returnTypeHint );
+    if( !bodyExpr ) return undefined;
 
     return new TirWildcardCaseMatcher(
         bodyExpr,
