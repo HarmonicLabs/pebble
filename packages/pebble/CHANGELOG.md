@@ -2,6 +2,74 @@
 
 All notable changes to the **pebble compiler** (`@harmoniclabs/pebble`) are documented in this file.
 
+## v0.6.2
+
+`match` and `case` on an integer, `fail` as an arm of an expression, and one statement with
+its `;` as the body of an `if` or of a `when`. Nothing changes for a program that compiled
+with 0.6.1: it compiles to the same bytes (the examples of this repository do, and so do the
+contracts the changes were checked on).
+
+### Language
+
+- **`match` and `case` on an `int`.** The arms are integer literals:
+
+  ```ts
+  match n {
+      when 0: return a;
+      when 1: return b;
+      else fail;
+  }
+
+  const price = case tier is 0 => 100 is 1 => 250 is 2 => 900 else fail;
+  ```
+
+  A literal is decimal, `0x…`, `0b…` or `0o…`, and can be negative. Each integer is named at
+  most once, and no list of literals covers every integer, so the `else` arm is required. An
+  `int` could only be compared until now: `match` and `case` took structs, optionals and enums.
+
+  Arms on integers close to each other compile to **one** UPLC `case` on the integer (which
+  takes `n` as it takes the constructor of index `n`): the cost is the same whatever the
+  integer is, where a chain of `if( n == … )` pays one comparison for every arm it goes
+  through.
+
+  | sixteen arms returning a constant      | bytes | cpu, first arm | cpu, last arm | mem, first | mem, last |
+  |----------------------------------------|------:|---------------:|--------------:|-----------:|----------:|
+  | `if( n == 0 ) return …;` sixteen times |   205 |      1,236,433 |     2,981,428 |      7,501 |    13,516 |
+  | `case n is 0 => … else fail`           |    60 |         96,100 |        96,100 |        700 |       700 |
+  | `case n is 0 => … else 0`              |    80 |        425,227 |       425,227 |      2,202 |     2,202 |
+
+  - With `else fail` the table is all there is: `case` fails for an integer with no branch,
+    which is what the `else` arm does. An arm that only fails keeps its branch.
+  - An `else` arm that does something is behind one check of the range (`0 <= n && n < length`),
+    and is in the script once however many integers run it.
+  - A table that would not start near 0 (`is 48 => … is 57 =>`), or with negative integers,
+    is indexed by the distance from the lowest integer.
+  - Integers too far apart for a table (`when 0:`, `when 1000:`) are compared one by one, in
+    the order of the arms; and so are one or two arms with an `else` arm that does something,
+    which the check of the range would cost more than.
+
+- **`fail` as an arm of a `case` expression, and as a branch of `? :`.** Such an arm has no
+  value, so it takes no part in the type of the expression: `case o is Some{ value } => value
+  else fail`, `n > 0 ? n : fail`. It was `Type 'void' is not assignable to type 'int'`, and the
+  only way to fail in an expression was a function that does.
+
+- **One statement with its `;` as the body of an `if`, of an `else` or of a `when`.** An
+  assignment, a `fail` with a message and a `trace` left their `;` where it was: a block took
+  it for one more (empty) statement, and what follows such a body did not.
+  `if( c ) x = 1; else x = 2;` was `Statement expected.`, and `when None{}: fail "none";`
+  followed by another arm was `'when' expected.`; only `{ x = 1; }`, or the body on a line of
+  its own with no `;`, was accepted. The three statements take their `;`, as `return`, `assert`
+  and `break` already did.
+
+### Diagnostics
+
+| Code  | Raised when |
+|-------|-------------|
+| 30214 | an integer literal is the pattern of an arm, and the value matched is not an `int` |
+| 30215 | a value of type `int` is matched by something that is not an integer literal |
+| 30216 | two arms name the same integer, however each is written (`when 1:` and `when 0x1:`) |
+| 30217 | a `match` or a `case` on an `int` has no `else` arm |
+
 ## v0.6.1
 
 No change to the compiler: a contract compiles to the same bytes as with 0.6.0. The
