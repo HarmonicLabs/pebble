@@ -2,6 +2,21 @@
 
 All notable changes to the **pebble compiler** (`@harmoniclabs/pebble`) are documented in this file.
 
+## v0.6.1
+
+No change to the compiler: a contract compiles to the same bytes as with 0.6.0. The
+dependencies changed, so that every package manager installs a `pebble` that starts.
+
+- **`@harmoniclabs/bitstream` is a dependency.** The compiler imports it (the flat
+  encoding of constants) but did not list it, so it was found only through another
+  package's copy. With a strict layout (pnpm with `hoist=false`, Yarn PnP) `pebble` did not
+  start: `Cannot find package '@harmoniclabs/bitstream'`. `@harmoniclabs/uplc` 2.0.9 lists
+  the two packages it imported the same way (`bitstream`, `obj-utils`).
+- **`@harmoniclabs/cbor` ^2.1.0** (was ^2.0.2): `@harmoniclabs/plutus-data` 2.1.1 needs
+  2.1.0 (its peer dependency). An install that kept a 2.0.x from an older lockfile warned of
+  an incorrect peer dependency and ran `plutus-data` without the 2.1.0 encoding fixes.
+- `@harmoniclabs/uplc` ^2.0.9, `@harmoniclabs/cardano-costmodels-ts` ^1.7.0.
+
 ## v0.6.0
 
 Milestone 3: the REPL and sourcemaps. `pebble repl` works with the files of the
