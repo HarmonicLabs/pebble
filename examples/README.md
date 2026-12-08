@@ -115,6 +115,38 @@ What the e2e proves (`npm run e2e:escrow`): accept before the deadline succeeds
 and **refund before it is rejected**; after the deadline refund succeeds and
 **accept is rejected**; mutual settlement splits the funds.
 
+## Source maps: which line refused a transaction
+
+`pebble compile` writes a source map next to each script (`out/out.flat.map`).
+Given the map, buildooor says where in the Pebble source a script failed. No
+node is needed: the transaction is built and evaluated locally.
+
+```bash
+npm install
+npm run demo:sourcemap
+```
+
+```text
+script '…' consumed with Spend redeemer and index '0'
+failed at src/index.pebble:81:13
+    at TwoPartyEscrow (src/index.pebble:81:13)
+```
+
+The demo
+([`two-party-escrow/offchain/refund-too-early.ts`](./two-party-escrow/offchain/refund-too-early.ts))
+asks the escrow for a refund 100 seconds before the deadline. Line 81 of its
+source is `assert txEarliest > deadline;`. All it gives the builder is the map:
+
+```ts
+const txBuilder = new TxBuilder(defaultProtocolParameters, genesisInfos, {
+    sourceMaps: [readFileSync(FLAT + ".map", "utf8")],
+});
+```
+
+`npm run golden:sourcemap` does the same for every failure site of both
+examples: each is triggered by its own transaction, and must be reported at its
+own line. CI runs the demo and these checks on Linux, macOS and Windows.
+
 ## Advanced: the-cardano-masterpiece
 
 A git submodule tracking
@@ -153,8 +185,9 @@ examples/
 │   ├── src/index.pebble     the validator
 │   └── offchain/
 │       ├── vesting.ts       datum/redeemer encoders + tx builders
-│       └── e2e.ts           the runnable devnet flow
-├── two-party-escrow/        same shape
+│       ├── e2e.ts           the runnable devnet flow
+│       └── sourcemap-golden.ts  every failure site, located through the source map
+├── two-party-escrow/        same shape, plus offchain/refund-too-early.ts (the source map demo)
 └── the-cardano-masterpiece  → git submodule (HarmonicLabs/the-cardano-masterpiece)
 ```
 

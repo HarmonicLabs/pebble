@@ -48,15 +48,15 @@ and called. With the CLI 0.6.0 or later:
 pebble> import { factorial } from "./src/factorial.pebble";
 pebble> factorial(5)
 120
-cpu: 2766005 | mem: 11221
+cpu: 2667929 | mem: 10621
 pebble> import { fibonacci } from "./src/fibonacci.pebble";
 pebble> fibonacci(10)
 55
-cpu: 6289504 | mem: 25047
+cpu: 6193504 | mem: 24447
 pebble> const n = factorial(4);
 pebble> fibonacci(n)
 46368
-cpu: 16831474 | mem: 64745
+cpu: 16616877 | mem: 63433
 pebble> :quit
 ```
 
