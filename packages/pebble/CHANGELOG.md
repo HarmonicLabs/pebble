@@ -19,12 +19,14 @@ bytes as with 0.6.2 on every system.
   its `\`, so its imports resolved from `/`: a test file importing another file did not
   find it.
 
-  A path that starts at a drive is now handled with `/` (`C:/project/src/index.pebble`,
-  which Node.js opens as the same file) and keeps its drive: nothing resolves above it.
-  Diagnostics name a file that way (`in C:/project/src/index.pebble:4:26`); source maps
-  name their sources from the project's root, as on every system (`src/index.pebble`).
-  The fix is in the compiler, so it holds for any tool that gives the `Compiler` a
-  Windows `root` or `entry`.
+  A path that starts at a drive is now read with either separator, and the paths made
+  from it are written with its own: an import of `C:\project\src\index.pebble` is
+  `C:\project\src\lib.pebble`, the spelling Node.js gives, so a tool finds its files under
+  the names it knows them by. Nothing resolves above the drive. Diagnostics name a file
+  that way too; source maps name their sources from the project's root, as on every
+  system (`src/index.pebble`). The fix is in the compiler, so it holds for any tool that
+  gives the `Compiler` a Windows `root` or `entry`: an editor checking a file that has
+  imports, for one.
 - **`pebble repl --config` from a directory on another drive** (pebble-cli). The session
   resolves relative imports from the working directory when that is in the project. From
   another drive `path.relative` gives the working directory whole: it was taken for a
@@ -34,9 +36,10 @@ bytes as with 0.6.2 on every system.
 
 ### Tests and CI
 
-- The path functions on Windows paths, and a project of four files exported and tested
-  from memory under `C:\project`: same bytes, source map and failure locations as under
-  `/project`. They run on every system.
+- The path functions on Windows paths, and a project of four files exported, tested and
+  checked from memory under `C:\project`, each file under the one name Node.js gives it:
+  same bytes, source map and failure locations as under `/project`. They run on every
+  system.
 - CI on Windows runs all the CLI's tests again (four failed since they were added in
   0.6.0, on the two bugs above), and for the first time the source map demo and the golden
   tests of the examples, which come after them.
