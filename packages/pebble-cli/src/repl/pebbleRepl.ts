@@ -58,6 +58,21 @@ function projectIo( root: string ): CompilerIoApi
     };
 }
 
+/**
+ * The project path of the session's source: in the working directory when that is in the
+ * project, so that relative imports resolve from there; at the project's root otherwise.
+ *
+ * `p` is the system's path module (the tests give Windows' or POSIX's). On Windows a working
+ * directory on another drive has no relative path from the root: `relative` gives it whole.
+ */
+export function replBufferPath( root: string, cwd: string, p: Pick<typeof path, "relative" | "isAbsolute" | "sep"> = path ): string
+{
+    const fromRoot = p.relative( root, cwd );
+    const dirs = fromRoot.split( p.sep ).filter( s => s.length > 0 );
+    const inProject = !p.isAbsolute( fromRoot ) && dirs[0] !== "..";
+    return "/" + [ ...( inProject ? dirs : [] ), BUFFER_NAME ].join( "/" );
+}
+
 function historyFile(): string | undefined
 {
     const env = process.env.PEBBLE_REPL_HISTORY;
@@ -80,9 +95,7 @@ export async function pebbleRepl( flags: ReplFlags = {} ): Promise<void>
     const config = loadProjectConfig( root, configPath === undefined ? undefined : path.basename( configPath ) );
     const hasConfig = existsSync( configPath ?? path.join( root, "pebble.config.json" ) );
 
-    // the session's source sits in the working directory: relative imports resolve from there
-    const fromRoot = path.relative( root, cwd ).split( path.sep ).filter( s => s.length > 0 );
-    const bufferPath = "/" + [ ...( fromRoot[0] === ".." ? [] : fromRoot ), BUFFER_NAME ].join( "/" );
+    const bufferPath = replBufferPath( root, cwd );
 
     const session = new ReplSession({ io: projectIo( root ), config, root, bufferPath });
 
