@@ -42,7 +42,7 @@ What you get out of the box:
   Pebble source failed (in `pebble test` and in buildooor), and
   `pebble debug` shows a test or a failed transaction statement by
   statement with the variables' values (`--json` for tools and AI
-  agents); the VS Code extension steps through it forwards and backwards;
+  agents);
 - **traces that cost nothing on chain**: `removeTraces` compiles the script
   as if its traces were not there, and the source map keeps them, so tests,
   the debugger and buildooor still print them;
