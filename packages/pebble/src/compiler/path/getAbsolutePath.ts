@@ -17,9 +17,27 @@ function splitPath(path: string): string[] {
 
 /**
  * Joins path segments into a normalized path
+ *
+ * @param fromDrive the first segment is a Windows drive (`C:`): the path starts there, not at `/`
  */
-function joinPath(segments: string[]): string {
+function joinPath(segments: string[], fromDrive: boolean = false): string {
+    if (fromDrive) return segments.length > 1 ? segments.join(PATH_DELIMITER) : segments.join(PATH_DELIMITER) + PATH_DELIMITER;
     return segments.length > 0 ? PATH_DELIMITER + segments.join(PATH_DELIMITER) : PATH_DELIMITER;
+}
+
+/** a Windows path that starts at a drive: `C:\a\b`, `C:/a/b` */
+const WINDOWS_DRIVE_PATH = /^[A-Za-z]:[\\/]/;
+
+/**
+ * The path as the compiler handles paths: its parts separated by `/`.
+ *
+ * A Windows path (`C:\project\src\index.pebble`) becomes `C:/project/src/index.pebble`,
+ * which Node.js opens as the same file. Any other path is returned as it is: in a POSIX
+ * file name a `\` is a character like any other.
+ */
+export function toCompilerPath( path: string ): string
+{
+    return WINDOWS_DRIVE_PATH.test( path ) ? path.replace( /\\/g, PATH_DELIMITER ) : path;
 }
 
 function getPathExtension(path: string): string | undefined {
@@ -74,11 +92,13 @@ export function getEnvRelativePath( filePath: string, projectRoot: string ): str
         typeof projectRoot === 'string'
     )) return undefined;
 
-    projectRoot = projectRoot.trim();
+    // a Windows root (`C:\project`) is handled as `C:/project`: the paths under it are
+    // built with `/`, and had no way to start with a root written with `\`
+    projectRoot = toCompilerPath( projectRoot.trim() );
     if( !projectRoot.endsWith( PATH_DELIMITER ) ) projectRoot += PATH_DELIMITER;
 
 
-    if( isAbsolutePath( filePath ) ) return filePath;
+    if( isAbsolutePath( filePath ) ) return toCompilerPath( filePath );
 
     filePath = getAbsolutePath( filePath.trim(), projectRoot )!;
     if( !filePath ) return undefined;
@@ -95,12 +115,19 @@ export function getEnvRelativePath( filePath: string, projectRoot: string ): str
  * getAbsolutePath("./c","/a/b.pebble") // returns "/a/c.pebble"
  * getAbsolutePath("../c","/a/b.pebble") // returns "/c.pebble"
  * getAbsolutePath("../../c", "/a/b.pebble") // returns undefined
+ * getAbsolutePath("./c", "C:\\a\\b.pebble") // returns "C:/a/c.pebble"
+ * getAbsolutePath("../../c", "C:\\a\\b.pebble") // returns undefined
  */
 export function getAbsolutePath(relativePath: string, absolutePath: string): string | undefined {
     if (!absolutePath || typeof absolutePath !== 'string') {
         return undefined;
     }
-    
+
+    // a Windows path keeps its drive as the first segment: nothing goes above it
+    absolutePath = toCompilerPath(absolutePath);
+    const fromDrive = WINDOWS_DRIVE_PATH.test(absolutePath);
+    const rootSegments = fromDrive ? 1 : 0;
+
     // Check if the relative path ends with a directory separator
     const endsWithSlash = relativePath.endsWith(PATH_DELIMITER) || relativePath.endsWith('./');
     
@@ -120,7 +147,7 @@ export function getAbsolutePath(relativePath: string, absolutePath: string): str
             continue;
         } else if (segment === '..') {
             // Go up one directory
-            if (resultSegments.length === 0) {
+            if (resultSegments.length === rootSegments) {
                 // Attempting to go beyond root directory
                 return undefined;
             }
@@ -132,7 +159,7 @@ export function getAbsolutePath(relativePath: string, absolutePath: string): str
     }
     
     // Join segments to form the result path
-    let result = joinPath(resultSegments);
+    let result = joinPath(resultSegments, fromDrive);
     
     // Add extension from the original file if needed
     result = addExtension(result, endsWithSlash);
