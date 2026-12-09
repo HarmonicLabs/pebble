@@ -99,10 +99,12 @@ export function determineReassignedVariablesAndReturn(
     stmt: TirStmt 
 ): ReassignedVariablesAndReturn
 {
-    // `keepSortedStrArrInplace` (used below) requires BOTH inputs sorted;
-    // `stmt.deps()` is NOT sorted, so sort a copy here. Without this, reassigned
-    // variables get spuriously dropped from the threaded loop/branch state —
-    // e.g. a `for` loop reassigning two accumulators would freeze all but one.
+    // `keepSortedStrArrInplace` (used below) requires BOTH inputs sorted. Every
+    // `deps()` gives its names sorted (a `while` statement's were not, before
+    // PEBBLE_BUGS 96); sorting a copy here keeps that true whatever a statement
+    // gives. Unsorted, reassigned variables got spuriously dropped from the threaded
+    // loop/branch state — e.g. a `for` loop reassigning two accumulators would freeze
+    // all but one.
     const originalStmtDeps = stmt.deps().slice().sort();
     const stack: TirStmt[] = [ stmt ];
 
@@ -178,10 +180,12 @@ export function determineReassignedVariablesAndFlowInfos(
     stmt: TirStmt 
 ): ReassignedVariablesAndFlowInfos
 {
-    // `keepSortedStrArrInplace` (used below) requires BOTH inputs sorted;
-    // `stmt.deps()` is NOT sorted, so sort a copy here. Without this, reassigned
-    // variables get spuriously dropped from the threaded loop/branch state —
-    // e.g. a `for` loop reassigning two accumulators would freeze all but one.
+    // `keepSortedStrArrInplace` (used below) requires BOTH inputs sorted. Every
+    // `deps()` gives its names sorted (a `while` statement's were not, before
+    // PEBBLE_BUGS 96); sorting a copy here keeps that true whatever a statement
+    // gives. Unsorted, reassigned variables got spuriously dropped from the threaded
+    // loop/branch state — e.g. a `for` loop reassigning two accumulators would freeze
+    // all but one.
     const originalStmtDeps = stmt.deps().slice().sort();
     const stack: TirStmt[] = [ stmt ];
 

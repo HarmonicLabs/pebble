@@ -3011,3 +3011,41 @@ const a1 = a0 * 5 % 1000003;
 // … a thousand of them
 const a1000 = a999 * 5 % 1000003;   // backend error: Maximum call stack size exceeded
 ```
+
+## BUG 96 — found the same day with the published 0.6.2, in a merge of two sorted lists (2026-12-09)
+
+### BUG 96 — MEDIUM: a `while` in a loop did not compile when its condition read a variable of the loop's body and its body read a name sorting before it — FIXED (2026-12-09)
+
+> **FIXED.** Every TIR node's `deps()` gives the names the node reads, sorted, each once:
+> a block takes its own variables out of the names its statements read by a binary search
+> (`filterSortedStrArrInplace`), and merges lists by binary insertion
+> (`mergeSortedStrArrInplace`), both counting on it. `TirWhileStmt.deps` gave the names its
+> condition reads, then those its body reads (`[ ...new Set( condition.deps().concat(
+> body.deps() ) ) ]`). When the body read a name that sorts before one the condition read,
+> the block holding the `while` did not find its own variable in that list: the variable
+> was counted as read from outside the block, and the loop around it, which assigns it,
+> carried it from one iteration to the next — looked up where it is not declared:
+> "variable 'going' not found in the context" (`ExpressifyCtx.getVariable`, from
+> `getBranchStmtReturnType`), reported by `pebble test` as a backend error.
+> `determineReassignedVariablesAndReturn` sorts the list it is given (since 0.3.3), which
+> hid the order at the top but not in the blocks below.
+>
+> `TirWhileStmt.deps` merges the two lists, as every other node does.
+>
+> **Which programs failed.** A `while` statement W, inside a loop L, whose condition reads
+> a variable `v` declared in L's body (or deeper, outside W), where W's body reads a name
+> that sorts before `v` — a variable (`acc` before `going`), or any builtin called as
+> `std.builtins.…` (named `__pebble__std__builtins__…`, before every name of a program) —
+> and `v` is assigned inside L. They failed to compile; none compiled to wrong code: a
+> variable declared in a loop's body is not visible outside it under its name (one that
+> shadows another is renamed, `§going_8p`), so the look-up always failed. Renaming
+> the variables made such a program compile: `zacc` in place of `acc` did.
+
+```pebble
+for( const x of xs ) {
+    let going = true;
+    while( going ) {
+        if( acc < x ) { acc = acc + 1; } else { going = false; }   // `acc` sorts before `going`
+    }
+}   // variable 'going' not found in the context; with `zacc` in place of `acc`, it compiled
+```

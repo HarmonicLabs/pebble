@@ -26,6 +26,9 @@ import { TirFuncExpr } from "../tir/expressions/TirFuncExpr";
 // 92 and 93 made the compiler emit wrong code: each of their cases gives, on 0.6.2,
 // a wrong VALUE (written next to it), not a failure. The controls are programs
 // either compiler gets right.
+//
+// PEBBLE_BUGS 96, found the same day with 0.6.2 in a merge of two sorted lists, is the
+// last `describe`.
 
 async function compileFn( src: string ): Promise<UPLCTerm> {
     const sources = new Map<string, Uint8Array>([["test.pebble", fromUtf8(src)]]);
@@ -485,3 +488,180 @@ describe("BUG 90: a chain of values each read by the next two", () => {
     });
 });
 
+
+// BUG 96 — a `while` in a loop, whose condition reads a variable declared in the loop's body
+// and whose body reads a name that sorts before it, did not compile: "variable 'going' not
+// found in the context". Every `deps()` gives the names a node reads sorted, each once: a
+// block takes its own variables out of its statements' names by a binary search that counts
+// on it. `TirWhileStmt.deps` gave its condition's names, then its body's. Whether such a
+// program compiled depended on how its variables were spelled (a builtin called in the body
+// is named `__pebble__std__builtins__…`, before every name of a program).
+
+/** calls `visit` on every TIR node `root` holds that tells the names it reads, each once */
+function forEachTirNodeWithDeps( root: unknown, visit: ( node: { deps(): string[] } ) => void ): void {
+    const seen = new Set<object>();
+    const stack: unknown[] = [ root ];
+    while( stack.length > 0 ) {
+        const t = stack.pop();
+        if( t === null || typeof t !== "object" || seen.has( t as object ) ) continue;
+        seen.add( t as object );
+        if( Array.isArray( t ) ) { stack.push( ...t ); continue; }
+        if( typeof ( t as any ).deps === "function" ) visit( t as { deps(): string[] } );
+        for( const k of Object.keys( t as object ) ) {
+            if( k === "type" || k === "range" || k === "returnType" || k === "_creationStack" || k === "resolvedValue" ) continue;
+            stack.push( ( t as any )[ k ] );
+        }
+    }
+}
+
+describe("BUG 96: a `while` in a loop, its condition reading a variable of the loop's body", () => {
+
+    test("`going` read by the condition, `acc` by the body (0.6.2: variable 'going' not found)", async () => {
+        const uplc = await compileFn( `
+export function main( n: int ): int {
+    const xs: List<int> = [ 3, 5 ];
+    let acc = n;
+    for( const x of xs ) {
+        let going = true;
+        while( going ) {
+            if( acc < x ) { acc = acc + 1; } else { going = false; }
+        }
+    }
+    return acc;
+}` );
+        expect( evalInt( uplc, 1n ) ).toBe( 5n );
+    });
+
+    test("a builtin called in the body: `std.builtins.lessThanInteger` (0.6.2: variable 'going' not found)", async () => {
+        const uplc = await compileFn( `
+export function main( n: int ): int {
+    let i = 0;
+    let steps = 0;
+    while( i < 3 ) {
+        let going = true;
+        while( going ) {
+            if( std.builtins.lessThanInteger( steps, i * n ) ) { steps = steps + 1; } else { going = false; }
+        }
+        i = i + 1;
+    }
+    return steps;
+}` );
+        expect( evalInt( uplc, 2n ) ).toBe( 4n );
+    });
+
+    test("three loops deep: `g` read by the condition, `acc` by the body (0.6.2: variable 'g' not found)", async () => {
+        const uplc = await compileFn( `
+export function main( n: int ): int {
+    const xs: List<int> = [ 3, 5 ];
+    let acc = n;
+    let k = 0;
+    while( k < 2 ) {
+        for( const v of xs ) {
+            let g = v;
+            while( g > 0 ) { acc = acc + 1; g = g - 1; }
+        }
+        k = k + 1;
+    }
+    return acc;
+}` );
+        expect( evalInt( uplc, 1n ) ).toBe( 17n );
+    });
+
+    test("a merge of two lists sorted by id (0.6.2: variable 'going' not found)", async () => {
+        const uplc = await compileFn( `
+struct Entry { id: int, weight: int }
+struct Change { kind: int, id: int, weight: int }
+
+// \`base\` and \`cs\` sorted by id; a change of kind 1 adds an entry, 2 removes one, 0 sets its weight
+function merged( base: List<Entry>, cs: List<Change> ): List<Entry> {
+    let out: List<Entry> = [];
+    let rest = cs;
+    for( const x of base ) {
+        let going = true;
+        while( going ) {
+            if( rest.isEmpty() ) {
+                going = false;
+            } else {
+                const c = rest.head();
+                if( std.builtins.lessThanInteger( c.id, x.id ) ) {
+                    out = out.prepend( Entry{ id: c.id, weight: c.weight } );
+                    rest = rest.tail();
+                } else {
+                    going = false;
+                }
+            }
+        }
+        let kept = true;
+        let weight = x.weight;
+        if( !rest.isEmpty() ) {
+            const c = rest.head();
+            if( c.id == x.id ) {
+                if( c.kind == 2 ) { kept = false; } else { weight = c.weight; }
+                rest = rest.tail();
+            }
+        }
+        if( kept ) { out = out.prepend( Entry{ id: x.id, weight: weight } ); }
+    }
+    for( const c of rest ) { out = out.prepend( Entry{ id: c.id, weight: c.weight } ); }
+    return out.reverse();
+}
+
+export function main( k: int ): int {
+    const base: List<Entry> = [ Entry{ id: 2, weight: 10 }, Entry{ id: 4, weight: 10 }, Entry{ id: 6, weight: 10 } ];
+    const cs: List<Change> = [
+        Change{ kind: 1, id: 1, weight: 7 },
+        Change{ kind: 0, id: 4, weight: 8 },
+        Change{ kind: 2, id: 6, weight: 0 },
+        Change{ kind: 1, id: 9, weight: 5 }
+    ];
+    let code = k;
+    for( const e of merged( base, cs ) ) { code = code * 1000 + e.id * 100 + e.weight; }
+    return code;
+}` );
+        // ids 1, 2, 4, 9 with weights 7, 10, 8, 5
+        expect( evalInt( uplc, 0n ) ).toBe( 107_210_408_905n );
+    });
+
+    test("every node gives the names it reads sorted, each once", async () => {
+        const sources = new Map<string, Uint8Array>([["test.pebble", fromUtf8( `
+export function main( n: int ): int {
+    let acc = n;
+    let k = 0;
+    while( k < 2 ) {
+        let going = true;
+        while( going ) {
+            if( std.builtins.lessThanInteger( acc, k * 4 ) ) { acc = acc + 1; } else { going = false; }
+        }
+        k = k + 1;
+    }
+    return acc;
+}` )]]);
+        const io = createMemoryCompilerIoApi({ sources, useConsoleAsOutput: false });
+        const program = await new AstCompiler( { ...testOptions, root: "/", entry: "test.pebble", compilerVersion: COMPILER_VERSION } as any, io, [] )
+            .export( "main", "test.pebble" );
+        const main = program.getMainOrThrow() as TirFuncExpr;
+        const notSorted: string[] = [];
+        forEachTirNodeWithDeps( main.body, node => {
+            const deps = node.deps();
+            if( !deps.every(( name, i ) => i === 0 || deps[ i - 1 ] < name ) )
+                notSorted.push( `${node.constructor.name}: ${deps.join( ", " )}` );
+        });
+        expect( notSorted ).toEqual( [] );
+    });
+
+    test("control: the condition's variable named before the body's (`going`, `zacc`)", async () => {
+        const uplc = await compileFn( `
+export function main( n: int ): int {
+    const xs: List<int> = [ 3, 5 ];
+    let zacc = n;
+    for( const x of xs ) {
+        let going = true;
+        while( going ) {
+            if( zacc < x ) { zacc = zacc + 1; } else { going = false; }
+        }
+    }
+    return zacc;
+}` );
+        expect( evalInt( uplc, 1n ) ).toBe( 5n );
+    });
+});
