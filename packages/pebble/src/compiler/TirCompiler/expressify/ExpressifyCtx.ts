@@ -158,6 +158,21 @@ export class ExpressifyCtx
     }
 
     /**
+     * the variable `varName` is, in this context, the parameter `paramName` of the
+     * function being compiled: a variable a loop reassigns, held by the loop function's
+     * parameter of its own name (see `expressifyForStmt`)
+     */
+    setFuncParamFor(
+        varName: string,
+        paramName: string,
+        type: TirType
+    ): void
+    {
+        this.setFuncParam( paramName, type );
+        this.setNewVariableName( varName, paramName );
+    }
+
+    /**
      * `undefined` means the variable is not in the local context.
      */
     getLocalVariable( name: string ): TirLettedExpr | ExpressifyFuncParam | undefined
@@ -281,6 +296,9 @@ export class ExpressifyCtx
             name,
             result
         );
+        // what the value reads, known before a value that reads this one asks
+        // (see `TirLettedExpr.deps`)
+        result.deps();
         return result.clone() as TirLettedExpr;
     }
 

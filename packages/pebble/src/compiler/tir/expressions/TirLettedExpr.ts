@@ -8,6 +8,8 @@ import { TirExpr } from "./TirExpr";
 import { ToIRTermCtx } from "./ToIRTermCtx";
 import { currentDebug } from "../../debug/DebugCollector";
 import { stampVarValue } from "../../../IR/sourceMap/irDebug";
+import { IRVar } from "../../../IR/IRNodes/IRVar";
+import { cloneIR, setCloneObserver } from "../../../IR/utils/iterativeTree";
 
 export class TirLettedExpr
     implements ITirExpr
@@ -21,7 +23,11 @@ export class TirLettedExpr
 
     constructor(
         readonly varName: string,
-        public expr: TirExpr,
+        /**
+         * the value, resolved (see `expressifyVars`); never changed once the letted is made,
+         * so that every use shares it (`cloneAtUse`)
+         */
+        readonly expr: TirExpr,
         readonly range: SourceRange,
         _unsafeVarSym?: symbol | undefined,
         _creationStack?: string | undefined,
@@ -55,8 +61,19 @@ export class TirLettedExpr
         return `/*letted '${this.varName}'*/(${indent_0}${this.expr.pretty(indent)}${indent_0})`;
     }
 
+    /**
+     * the variables the value reads; computed once per value (the value never changes,
+     * and every use of it shares it). `ExpressifyCtx` asks it as each letted is made, so
+     * the letted a value reads have theirs already: the computation does not go down a
+     * chain of values (PEBBLE_BUGS 95)
+     */
     deps(): string[] {
-        return this.expr.deps();
+        let deps = depsOfValue.get( this.expr );
+        if( deps === undefined ) {
+            deps = this.expr.deps();
+            depsOfValue.set( this.expr, deps );
+        }
+        return deps.slice();
     }
 
     clone(): TirExpr
@@ -81,12 +98,21 @@ export class TirLettedExpr
         );
     }
 
-    /** a clone standing for one use of the variable: its IR takes the use's range */
+    /**
+     * a clone standing for one use of the variable: its IR takes the use's range.
+     *
+     * The value is shared, not copied: it is resolved once and never changed after
+     * (`expr` is readonly). A copy per use copied, with it, the values of the letted it
+     * reads, each with the values of theirs: a value read by two others was copied twice,
+     * each level of reuse doubling the copies (a chain of `const`s each read by the next
+     * two was exponential in its length), and a chain read once each was quadratic
+     * (PEBBLE_BUGS 90, 95).
+     */
     cloneAtUse( useRange: SourceRange ): TirLettedExpr
     {
         return new TirLettedExpr(
             this.varName,
-            this.expr.clone() as any,
+            this.expr,
             useRange.clone(),
             this._irVarSym,
             this._creationStack,
@@ -102,9 +128,69 @@ export class TirLettedExpr
 
     toIR( ctx: ToIRTermCtx ): IRTerm
     {
+        // a letted read inside the value of another, in the same scope: its own value is
+        // converted by the loop below, not by a recursion one level deeper per value read
+        // (a chain of `const`s each read by the next was a recursion as deep as the chain,
+        // and overflowed the stack: PEBBLE_BUGS 95). Only within one scope: a value read
+        // inside a lambda or a `case` arm of another value is converted there, as before.
+        if( pendingValues !== undefined && pendingValues.ctx === ctx )
+        {
+            const placeholder = new IRVar( Symbol( "pending letted value" ) );
+            const letted = this._letted( placeholder );
+            const pending: PendingValue = { letted: this, ctx, placeholder, copies: [], holder: undefined };
+            pendingValues.queue.push( pending );
+            pendingByPlaceholder.set( placeholder, pending );
+            return letted;
+        }
+
+        const enclosing = pendingValues;
+        const own: PendingValue[] = [];
+        pendingValues = { ctx, queue: [] };
+        const previousObserver = setCloneObserver( notePlaceholderCopy );
+        try {
+            const letted = this._letted( this.expr.toIR( ctx ) );
+            // the values read by this one, and by those, in turn: the order they are
+            // converted in does not matter, each lands where its placeholder is
+            const queue = pendingValues.queue;
+            while( queue.length > 0 )
+            {
+                const pending = queue.pop()!;
+                own.push( pending );
+                const value = pending.letted.expr.toIR( pending.ctx );
+                pending.holder = fillPlaceholder( pending.placeholder, value );
+            }
+            // a placeholder copied meanwhile (the conversion of a `case` copies the IR of an
+            // arm it uses twice): the copy gets a copy of what its original got, as when the
+            // copy was made of the value converted in place. A copy can itself hold copies
+            // of other placeholders, filled in turn.
+            for( let filledOne = true; filledOne; )
+            {
+                filledOne = false;
+                for( const pending of own )
+                {
+                    while( pending.copies.length > 0 )
+                    {
+                        const copy = pending.copies.shift()!;
+                        // what the letted holds now: its value, with what was pending in it filled
+                        fillPlaceholder( copy, cloneIR( pending.holder!.value ) );
+                        filledOne = true;
+                    }
+                }
+            }
+            return letted;
+        }
+        finally {
+            setCloneObserver( previousObserver );
+            for( const pending of own ) pendingByPlaceholder.delete( pending.placeholder );
+            pendingValues = enclosing;
+        }
+    }
+
+    private _letted( value: IRTerm ): IRLetted
+    {
         const letted = new IRLetted(
             this._irVarSym,
-            this.expr.toIR( ctx ),
+            value,
             {
                 ...( this.siteScoped ? { siteScoped: true } : {} ),
                 ...( this.eagerFnScope ? { eagerFnScope: true } : {} ),
@@ -120,4 +206,66 @@ export class TirLettedExpr
         }
         return letted;
     }
+}
+
+/** the variables a letted value reads (see `TirLettedExpr.deps`) */
+const depsOfValue: WeakMap<TirExpr, string[]> = new WeakMap();
+
+/** a letted value whose conversion waits, and the placeholder that stands for it */
+interface PendingValue {
+    letted: TirLettedExpr;
+    ctx: ToIRTermCtx;
+    placeholder: IRVar;
+    /** the copies made of the placeholder before it was filled (see `notePlaceholderCopy`) */
+    copies: IRVar[];
+    /** the letted the placeholder was the value of, once filled */
+    holder: IRLetted | undefined;
+}
+
+/**
+ * the letted values read inside the value being converted, in its scope, whose own values
+ * are still to convert (see `TirLettedExpr.toIR`)
+ */
+let pendingValues: {
+    ctx: ToIRTermCtx,
+    queue: PendingValue[]
+} | undefined = undefined;
+
+/** every placeholder not filled yet, and every copy of one, to what it stands for */
+const pendingByPlaceholder: Map<IRTerm, PendingValue> = new Map();
+
+/** a copy made of a placeholder (or of a copy) is filled as the placeholder is */
+function notePlaceholderCopy( original: IRTerm, copy: IRTerm ): void
+{
+    const pending = pendingByPlaceholder.get( original );
+    if( pending === undefined ) return;
+    pending.copies.push( copy as IRVar );
+    pendingByPlaceholder.set( copy, pending );
+}
+
+/** puts `value` where `placeholder` is (the value of a letted); returns that letted */
+function fillPlaceholder( placeholder: IRVar, value: IRTerm ): IRLetted
+{
+    // what was stamped on the placeholder is said of the value (debug information)
+    stampVarValue( value, ( placeholder.meta as { varValue?: any } ).varValue );
+    // the placeholder is the value of a letted: of its own, or of the one that took
+    // its own as value (`IRLetted` keeps the value of a letted it is given)
+    const holder = placeholder.parent;
+    if(!( holder instanceof IRLetted )) throw new Error( "a pending letted value is not held by a letted" );
+    holder.value = value;
+    pendingByPlaceholder.delete( placeholder );
+    return holder;
+}
+
+/**
+ * `expr` converted with nothing left pending in it: for the IR that is looked at as it is
+ * converted (evaluated to a constant at compile time). The letted values read there are
+ * converted before this returns, by a loop of their own, as at the top of a scope.
+ */
+export function toIRComplete( expr: { toIR( ctx: ToIRTermCtx ): IRTerm }, ctx: ToIRTermCtx ): IRTerm
+{
+    const enclosing = pendingValues;
+    pendingValues = undefined;
+    try { return expr.toIR( ctx ); }
+    finally { pendingValues = enclosing; }
 }

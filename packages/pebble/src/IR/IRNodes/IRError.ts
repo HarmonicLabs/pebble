@@ -67,6 +67,8 @@ export class IRError
         this._parent = newParent;
     }
 
+    /** a leaf has no children: its copy (see `cloneIR`) */
+    cloneWith( _children: unknown[] ): IRError { return this.clone(); }
     clone(): IRError
     {
         const cloned = new IRError( this.msg, { ...this.addInfos } );

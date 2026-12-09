@@ -3927,8 +3927,19 @@ export class Parser extends DiagnosticEmitter
                 // else fall through to default
             }
             default: {
-                // tn.reset(state);
-                // statement = this.parseExprStmt();
+                // a word that is a keyword somewhere and can name a variable everywhere else
+                // (`from`, `as`, `is`, `readonly`, the words of a contract: see
+                // `tokenIsAlsoIdentifier`) starts an assignment to that variable, as an
+                // identifier does. The switch reads the token as the keyword, which starts no
+                // statement: a variable could be declared `from`, read and passed, but
+                // `from = from + x;` was "Statement expected." (PEBBLE_BUGS 94). Read it again
+                // as the identifier it is here.
+                if( tokenIsAlsoIdentifier( token ) )
+                {
+                    tn.reset( state );
+                    statement = this.parseAssignmentStatement();
+                    if( statement ) tn.skip( Token.Semicolon ); // if any, as for an identifier
+                }
                 break;
             }
         }

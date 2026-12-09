@@ -44,6 +44,28 @@ bytes as with 0.6.2 on every system.
   0.6.0, on the two bugs above), and for the first time the source map demo and the golden
   tests of the examples, which come after them.
 
+### PEBBLE_BUGS 90 to 96, one line each
+
+Six defects found with 0.6.2 in nested loops that reassign variables, lambdas that shadow
+and long chains of bindings, two of which made the compiler emit wrong code: a loop could
+start from, or read inside, values computed from the variables it reassigns (PEBBLE_BUGS
+92, 93). Recompile and compare: a script that changes is one that had a loop or a lambda
+of those shapes (the entries say exactly which).
+
+A seventh, found the same day with 0.6.2, kept some `while` loops from compiling, depending
+on how their variables were named (PEBBLE_BUGS 96).
+
+The repro, the root cause and the fix of each are in `PEBBLE_BUGS.md`, and the tests in
+`compiler.loopAndDeepTermBugs.0_6_2.test.ts`.
+
+- **90**: a chain of values each read by the next two compiled in time exponential in its length: the copies expressify made are gone; the backend's are not (open, see `PEBBLE_BUGS.md`).
+- **91**: `for( ; i < n; )` and `for( ;; )`: a missing part failed, with no diagnostic, and the function holding the loop vanished.
+- **92**: wrong code: a loop started from values recomputed from the latest values of the variables they read.
+- **93**: wrong code: a value read in a loop, or in a lambda, read the loop's or the lambda's variable of the name it read.
+- **94**: `from = …` (and `as`, `is`, `readonly`, `state`, … at the start of a statement) did not parse.
+- **95**: a chain of a thousand `const`s each read by the next overflowed the stack: the walks of a term keep their own stacks.
+- **96**: a `while` in a loop, its condition reading a variable of the loop's body and its body a name sorting before it (`acc` before `going`, or any `std.builtins` call), failed with "variable 'going' not found in the context".
+
 ## v0.6.2
 
 `match` and `case` on an integer, `fail` as an arm of an expression, and one statement with

@@ -90,6 +90,8 @@ export class IRSelfCall
 
     children(): IRTerm[] { return []; }
 
+    /** a leaf has no children: its copy (see `cloneIR`) */
+    cloneWith( _children: unknown[] ): IRSelfCall { return this.clone(); }
     clone(): IRSelfCall
     {
         const cloned = new IRSelfCall(

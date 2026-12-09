@@ -3,6 +3,12 @@ import type { IRTerm } from "../../IRTerm";
 import type { BaseIRMetadata } from "../../IRNodes/BaseIRMetadata";
 import { recordOwnTerms, UplcMarks } from "../../sourceMap/uplcMarks";
 
+/** a node whose UPLC term is built from the conversions of terms it holds (see `ToUplcCtx.convert`) */
+interface ConvertsFromChildren {
+    uplcChildren( ctx: ToUplcCtx ): [ IRTerm, ToUplcCtx ][];
+    uplcBuild( converted: UPLCTerm[], ctx: ToUplcCtx ): UPLCTerm;
+}
+
 export class ToUplcCtx
 {
     readonly parent: ToUplcCtx | undefined;
@@ -41,9 +47,51 @@ export class ToUplcCtx
         return new ToUplcCtx( this, variables );
     }
 
-    /** `node.toUPLC( this )`, recording which terms the node created (sourcemaps) */
-    convert( node: IRTerm ): UPLCTerm {
-        const uplc = node.toUPLC( this );
+    /**
+     * `node.toUPLC( this )`, recording which terms the node created (sourcemaps).
+     *
+     * With a stack of its own: a node that holds others (`uplcChildren`) is built from their
+     * conversions (`uplcBuild`), made first, in the order and the scopes it gives. The
+     * recursion this replaces went one call deeper per term, and a term thousands of terms
+     * deep overflowed the JavaScript stack (PEBBLE_BUGS 95). The terms are converted, and
+     * their sources recorded, in the order the recursion did.
+     */
+    convert( root: IRTerm ): UPLCTerm {
+        const converted: UPLCTerm[] = [];
+        const stack: { node: IRTerm, ctx: ToUplcCtx, open: boolean, nChildren: number }[] = [
+            { node: root, ctx: this, open: false, nChildren: 0 }
+        ];
+        while( stack.length > 0 )
+        {
+            const top = stack[ stack.length - 1 ];
+            const node = top.node as IRTerm & Partial<ConvertsFromChildren>;
+            if( !top.open )
+            {
+                if( typeof node.uplcChildren !== "function" )
+                {
+                    // a leaf (or a node that cannot be converted: it says so)
+                    stack.pop();
+                    converted.push( top.ctx._record( node, node.toUPLC( top.ctx ) ) );
+                    continue;
+                }
+                top.open = true;
+                const children = node.uplcChildren( top.ctx );
+                top.nChildren = children.length;
+                for( let i = children.length - 1; i >= 0; i-- )
+                    stack.push({ node: children[i][0], ctx: children[i][1], open: false, nChildren: 0 });
+                continue;
+            }
+            stack.pop();
+            const start = converted.length - top.nChildren;
+            const ofChildren = converted.slice( start );
+            converted.length = start;
+            converted.push( top.ctx._record( node, node.uplcBuild!( ofChildren, top.ctx ) ) );
+        }
+        return converted[0];
+    }
+
+    /** records which terms `node` created (sourcemaps); returns `uplc` */
+    private _record( node: IRTerm, uplc: UPLCTerm ): UPLCTerm {
         if( this.marks !== undefined ) recordOwnTerms( uplc, node.meta as BaseIRMetadata, this.marks );
         return uplc;
     }

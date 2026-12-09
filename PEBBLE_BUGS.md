@@ -2750,3 +2750,302 @@ spelling; a data constant with maps and lists reads back);
 `plutus-data/src/__tests__/Data.toString.test.ts` (27 tests run where 16 did).
 Three assertions in plutus-machine's `evalAsync.test.ts` spelled the old
 `(con boolean …)` and were updated.
+
+## BUGs 90–95 — nested loops, lambdas that shadow, long chains of bindings: found with the published 0.6.2 (2026-12-09)
+
+Programs written with `@harmoniclabs/pebble` 0.6.2 that have long straight-line arithmetic
+(chains of `const`s, each computed from the ones before), loops nested in loops that
+reassign the variables they carry, and lambdas whose parameters or variables are named as
+variables of the enclosing function. Six defects; two of them made the compiler emit wrong
+code (92, 93). Each has a minimal program in `compiler.loopAndDeepTermBugs.0_6_2.test.ts`.
+
+### BUG 90 — HIGH (compile time): exponential in a chain of values each read more than once — PARTLY FIXED, OPEN in the backend (2026-12-09)
+
+> **What it is.** A `const` is a letted value: it holds the expression it was given, and
+> every read of it is the value, which the backend shares again by hashing (`handleLetted`
+> binds once the occurrences with the same hash). Every read was a COPY of the value, made
+> with copies of the values it reads in turn. A value read by the next two
+> (`v_i = f( v_{i-1}, v_{i-2} )`) is copied as often as there are paths to it: the number
+> of copies grows as the Fibonacci numbers, by about 1.62 per link. 32 links ran the
+> compiler out of 3 GB; a chain of sums each reading the last sum eight times, out of 4 GB.
+> The copies were made at two levels:
+>
+> - **expressify** (`TirLettedExpr.cloneAtUse`): each use took a deep copy of the value,
+>   with the values it reads. **Fixed**: the value is resolved once and never changed after
+>   (BUG 92; `expr` is readonly now), and every use shares it. The cost of expressify on
+>   such a chain is linear (`compiler.loopAndDeepTermBugs.0_6_2.test.ts`, BUG 90: 87,845 TIR
+>   objects for 20 links before, under 1,200 after). This is also what made a chain read
+>   once quadratic (BUG 95).
+> - **the IR** (`TirLettedExpr.toIR`): a value is converted where it is read, and an
+>   `IRLetted` holds its value at each occurrence, nested values included. That is how the
+>   backend works: the passes before `handleLetted` rewrite letted values where they are,
+>   some according to where they are (`rewriteHeadTailInCaseConsAndReturnRoot` and
+>   `introduceCaseForDualHeadTailAndReturnRoot` replace `headList( L )` inside the
+>   `case L of cons h t` they are in; `eliminateDataRoundTripsAndReturnRoot` resolves the
+>   head of an application through the bindings around it), and `handleLetted` merges the
+>   copies that came out equal. **Not fixed**: the IR handed to the backend is still a tree
+>   with a copy of a value at each path to it, and both its construction and every pass
+>   over it are exponential in such a chain.
+>
+> **What fixing the backend takes.** A letted value shared by its occurrences (a DAG), with:
+> every walk of the backend visiting a shared value once (some fifty traversal and mutation
+> sites); a copy made of a shared value where a pass rewrites it according to its context
+> (the three passes above), so that occurrences in different contexts still diverge as
+> they do now; and `handleLetted` copying a shared value where it inlines or binds it. The
+> scripts must come out the same bytes: the decisions of `handleLetted` depend on the
+> copies the passes made. Not done here.
+>
+> Measured (a chain `v_i = ( v_{i-1} * v_{i-2} + i ) % P`, one at a time under a 7 GB cap):
+>
+> | links | 0.6.2 | now |
+> |---|---|---|
+> | 24 (an exported function) | 37 s, 1.2 GB (expressify 1.7 s; the backend 34 s) | 33 s, 1.3 GB (expressify 4 ms; the backend 32 s) |
+> | 32 (the reproduction, a `test`) | out of memory (6.5 GB of heap) after 42 s | out of memory after 62 s |
+>
+> The backend's time grows by 1.62 a link with either compiler: 32 links stay out of reach.
+
+```pebble
+const v2 = ( v1 * v0 + 2 ) % P;
+const v3 = ( v2 * v1 + 3 ) % P;   // each value read by the next two
+// …
+const v32 = ( v31 * v30 + 32 ) % P;
+```
+
+### BUG 91 — MEDIUM: a `for` statement without an initializer, or without a condition — FIXED (2026-12-09)
+
+> **FIXED.** The three parts of `for( init; condition; update )` may each be left
+> out, and the parser takes them so. `_compileForStmt` took a missing initializer
+> (`stmt.init` undefined) for a failed one, and so a missing condition: it returned
+> `undefined`, which says "this statement did not compile", and reported nothing.
+> The function holding the loop was then left out of the program without a
+> diagnostic, and the first call of it failed in the backend:
+> `variable '§h_0' not found in the context` (the function's own name). An exported
+> function holding such a loop was itself the one left out: `ERROR 101: Contract is
+> missing`. A missing initializer is no initializer now (an empty list), and a
+> missing condition no condition: the loop goes on until a `break` or a `return`
+> ends it, which the rest of the compiler already handled (`expressifyForStmt`
+> tests `stmt.condition`).
+
+```pebble
+let i = 0;
+for( ; i < 4; ) { i = i + 1; }   // the function holding it vanished
+for( ;; ) { if( done ) break; }  // the same
+```
+
+### BUG 92 — CRITICAL (wrong code): a loop started from values recomputed from the latest values of what they read — FIXED (2026-12-09)
+
+> **FIXED.** Expressify turns every variable into a constant per assignment (SSA):
+> a read of a variable is resolved, where it is, to the value it holds there — a
+> letted value (`TirLettedExpr`, the expression it was given, already resolved), or
+> a parameter of the function being compiled. A loop becomes a recursive function
+> called with the values of the variables it reassigns. `expressifyForStmt` built
+> that call from values `getBranchStmtReturnType` had already resolved, and passed
+> them through `expressifyVars` a second time; and `expressifyVars` resolved again
+> what a letted value reads (`expr.expr = expressifyVars( ctx, expr.expr )`).
+> Resolving is not idempotent: `setNewVariableName` points every earlier name of a
+> variable to its newest one, so a second resolution reads each variable at its
+> LATEST value. A value taken before an assignment was recomputed from the value
+> after it.
+>
+> A letted value is resolved once, where it is introduced (all of them are made by
+> expressify, from expressions it has resolved): `expressifyVars` returns a
+> `TirLettedExpr` as it is now, and `expressifyForStmt` resolves only the
+> initializers of the `for` statement's own declarations, which are source
+> expressions.
+>
+> **Which programs were miscompiled.** A loop L that reassigns a variable `v`
+> (anywhere in its body, nested loops and branches included), where:
+>
+> 1. before L, `v` was given a value that reads a variable `w` — directly, or
+>    through `const`s and `let`s computed from `w`;
+> 2. where `v` got that value, `w` was held as a parameter: a parameter of the
+>    function (a `let` parameter), a variable that an enclosing loop reassigns
+>    (`v` computed in that loop's body before `w` was reassigned there), or the
+>    result of an earlier `if`, `match` or loop that reassigned `w`;
+> 3. `w` was reassigned after that and before L (for the third kind, in the same
+>    block).
+>
+> L then started from `v` computed with the value `w` has when L starts. Without a
+> loop that reassigns `v` nothing was recomputed: a value only read, or read after
+> its source changed, was right. The probe used to find the cases in existing
+> contracts emulates exactly this.
+
+```pebble
+while( !ii.isEmpty() ) {
+    let n = ii.head();
+    ii = ii.tail();
+    let d = 3;
+    while( d > 0 ) { n = n * 2; d = d - 1; }   // started from ii.tail().head()
+    acc = acc * 1000 + n;
+}
+```
+
+With `[3, 5]` the script failed (`headList` of an empty list) where 24040 was
+expected; with a list one longer than the loop takes, it returned a wrong number
+(40000). A `let` parameter: `let n = w * 10; w = w + 1; while( … ) { n = n + 1; … }`
+returned 22 for `w = 1`, not 12.
+
+### BUG 93 — CRITICAL (wrong code): a value computed before a loop or a lambda read that loop's, or that lambda's, variable of the same name — FIXED (2026-12-09)
+
+> **FIXED.** A letted value holds the expression it was computed from, and that
+> names the parameters it read; TIR is converted to IR at each place the value is
+> read, and `ToIRTermCtx` resolves a name to the innermost variable of that name.
+> Two kinds of function hand such values to a scope of their own:
+>
+> - the function a loop becomes (`expressifyForStmt`): its parameters were named as
+>   the variables it carries. A value computed before the loop from a variable the
+>   loop reassigns, read inside the loop, read the loop's current value of it;
+> - a lambda: the AST compiler gives a declaration a name of its own when it
+>   shadows a variable of the same function (`shadowsFunctionLocal`), but not when
+>   it shadows one of an enclosing function, on the ground that "closures get their
+>   own context". A value of the enclosing function read inside the lambda does
+>   not: a lambda's parameter, a `case` binding in it, or a variable of it, named as
+>   a variable the value read, took the read over.
+>
+> Both are named apart now: each parameter of a loop function has a name of its own
+> (`ExpressifyCtx.setFuncParamFor` maps the variable to it), and a declaration that
+> shadows a variable of an enclosing function is renamed as one that shadows a
+> variable of its own function. Nothing else changes: a name the source reads is
+> resolved as before, and the IR binds by symbol.
+>
+> **Which programs were miscompiled.** A value — a `const`, or a value a `let`
+> holds — computed from a variable `w` that was, there, a parameter of the function
+> or a variable an enclosing loop reassigns, and read:
+>
+> 1. inside a loop that reassigns `w` (its condition, its body or its update): it
+>    read `w` as the loop has it in that iteration; or
+> 2. inside a lambda, in the scope of a parameter of the lambda, of a `case` or
+>    `match` binding in it, or of a variable it declares and a loop in it
+>    reassigns, named as `w`: it read that variable.
+
+```pebble
+// the lengths of the runs of equal values: [ 1, 1, 2, 3, 3, 3 ] -> 213
+while( !rest.isEmpty() ) {
+    const b = rest.head();
+    let k = 0;
+    while( !rest.isEmpty() && rest.head() == b ) {   // compared rest.head() with itself
+        rest = rest.tail();
+        k = k + 1;
+    }
+    n = n * 10 + k;
+}                                                    // returned 6
+
+const y = x + 1;
+const f = ( x: int ): int => x + y;                  // f( 10 ) was 10 + 11
+```
+
+### BUG 94 — LOW: an assignment to a variable named `from` did not parse — FIXED (2026-12-09)
+
+> **FIXED.** `from`, `as`, `is`, `readonly` and the words of a contract (`state`,
+> `param`, `spend`, `mint`, …) are keywords in some places and can name a variable
+> anywhere else (`tokenIsAlsoIdentifier`): such a variable could be declared, read
+> and passed. `parseStatement` reads the first token with the default identifier
+> handling, which returns the keyword; no case of the switch takes it, and
+> `from = from + x;` was `ERROR 1368: "Statement expected."`, reported at the end of
+> the line before. A statement starting with one of those words is read again as
+> the identifier it is and parsed as an assignment, as one starting with an
+> identifier is (`=`, `+=`, `++`, and the diagnostics for a call or a field).
+
+```pebble
+let from = 0;
+for( const x of xs ) { from = from + x; }   // Statement expected.
+```
+
+### BUG 95 — MEDIUM: a term thousands of terms deep overflowed the stack — FIXED (2026-12-09)
+
+> **FIXED.** Straight-line code whose values form a chain (`const a1 = a0 * 5 % p; const a2
+> = a1 * 5 % p; …`, each read once, by the next) is an expression as deep as the chain once
+> its values are inlined: a thousand `const`s are some five thousand IR terms deep. Every
+> walk on the way went down a term by calling itself once per term: "Maximum call stack
+> size exceeded" (from about 1,000 links; a chain of 400 compiled). The walks, each with a
+> stack of its own now, in the order of the recursion it replaces:
+>
+> - expressify: the copy of a value per use (now shared: BUG 90), quadratic as well;
+> - `TirLettedExpr.deps` (the variables a value reads: computed once per value, as it is
+>   made) and `TirLettedExpr.toIR` (a letted read inside the value of another, in the same
+>   scope, is converted from a worklist: a placeholder stands in until then; a copy made
+>   of one meanwhile is filled as it is, and IR evaluated at compile time is converted
+>   whole first, `toIRComplete`);
+> - the hash and the copy of every IR node (`hashDescendants`, `cloneIR`,
+>   `IR/utils/iterativeTree.ts`), `sanifyTree`, `eliminateDataRoundTripsAndReturnRoot`,
+>   `removeUnusedVarsAndReturnRoot`, `introduceCaseForDualHeadTailAndReturnRoot`,
+>   `replaceHoistedWithLetted`, `getSortedLettedSet`, `handleRecursiveTerms`, and the
+>   conversion to UPLC (`ToUplcCtx.convert`, from each node's `uplcChildren`/`uplcBuild`);
+> - and `iterTree`, iterative already, walked again all the terms a parent held each time a
+>   term it held was replaced: quadratic in the depth (17 s of `replaceNatives` for 3,000
+>   links). The parent visited again does not enter the terms it held that the walk has just
+>   been all through.
+>
+> Every script of this repository's examples (12) and 48 existing scripts of downstream
+> projects, 60 in all, compile to the same bytes as with 0.6.2, and the suite passes. In
+> the same time, too: a 15 kB script in 18.2 s (0.6.2: 18.3 s), an 8 kB one in 9.5 s (9.3
+> s), medians of three runs, with the same largest heap (213 MB before a collection, for
+> the second). A first version of these walks
+> took 10% more: a stack entry, a closure and a list of children per term, and the hash of
+> every term entered its children again; they keep plain arrays now, and the hash of a term
+> computed by `hashDescendants` does not walk again.
+>
+> **What is left.** `handleLetted` handles one letted value per round and looks at the whole
+> term each round: quadratic in the number of values in such a chain (33 s for 2,000, 14
+> min for 10,000). `inlineSingleUseLetBindings` counts the uses of each binding over the
+> whole body it is in, quadratic as well (65 s for 10,000). And `@harmoniclabs/uplc` (2.0.9) checks the result
+> (`isClosedTerm`) and writes it (`UPLCEncoder.encodeTerm`) by recursions of its own, which
+> overflow from some 7,000 nested applications (3,000 additions nested in one another pass,
+> 4,000 do not), about 2,000 such `const`s
+> (`src/UPLCTerm/UPLCTerm.ts` `_isClosedTerm`, `src/UPLCEncoder/UPLCEncoder.ts`
+> `encodeTerm`; not this package: reported, not changed). `@harmoniclabs/plutus-machine`
+> (3.1.0) evaluates such a term (40,000 nested additions).
+>
+> Measured (one at a time, under a 7 GB cap, on a shared machine at a load of about 30):
+>
+> | chain of `const`s each read once, by the next | 0.6.2 | now |
+> |---|---|---|
+> | 1,000 (the reproduction, a `test`) | fails in 1.4 s, "Maximum call stack size exceeded" (392 MB) | passes in 4.2 s (138 MB) |
+> | 1,500, with a source map | fails: "Maximum call stack size exceeded", converting to IR | 16,885 bytes in 13 s (248 MB) |
+> | 2,000 (an exported function) | fails in 3.5 s, "Maximum call stack size exceeded", converting to IR (1.2 GB) | every pass of the compiler and the conversion to UPLC, 36 s (`handleLetted` 33 s of it); then `@harmoniclabs/uplc`'s `isClosedTerm` overflows (271 MB) |
+> | 10,000 (an exported function) | out of memory (6.5 GB of heap) in expressify, after 40 s | every pass of the compiler and the conversion to UPLC, 15 min (`handleLetted` 14 min of it, `inlineSingleUseLetBindings` 65 s); then `isClosedTerm` overflows (604 MB) |
+
+```pebble
+const a0 = 3;
+const a1 = a0 * 5 % 1000003;
+// … a thousand of them
+const a1000 = a999 * 5 % 1000003;   // backend error: Maximum call stack size exceeded
+```
+
+## BUG 96 — found the same day with the published 0.6.2, in a merge of two sorted lists (2026-12-09)
+
+### BUG 96 — MEDIUM: a `while` in a loop did not compile when its condition read a variable of the loop's body and its body read a name sorting before it — FIXED (2026-12-09)
+
+> **FIXED.** Every TIR node's `deps()` gives the names the node reads, sorted, each once:
+> a block takes its own variables out of the names its statements read by a binary search
+> (`filterSortedStrArrInplace`), and merges lists by binary insertion
+> (`mergeSortedStrArrInplace`), both counting on it. `TirWhileStmt.deps` gave the names its
+> condition reads, then those its body reads (`[ ...new Set( condition.deps().concat(
+> body.deps() ) ) ]`). When the body read a name that sorts before one the condition read,
+> the block holding the `while` did not find its own variable in that list: the variable
+> was counted as read from outside the block, and the loop around it, which assigns it,
+> carried it from one iteration to the next — looked up where it is not declared:
+> "variable 'going' not found in the context" (`ExpressifyCtx.getVariable`, from
+> `getBranchStmtReturnType`), reported by `pebble test` as a backend error.
+> `determineReassignedVariablesAndReturn` sorts the list it is given (since 0.3.3), which
+> hid the order at the top but not in the blocks below.
+>
+> `TirWhileStmt.deps` merges the two lists, as every other node does.
+>
+> **Which programs failed.** A `while` statement W, inside a loop L, whose condition reads
+> a variable `v` declared in L's body (or deeper, outside W), where W's body reads a name
+> that sorts before `v` — a variable (`acc` before `going`), or any builtin called as
+> `std.builtins.…` (named `__pebble__std__builtins__…`, before every name of a program) —
+> and `v` is assigned inside L. They failed to compile; none compiled to wrong code: a
+> variable declared in a loop's body is not visible outside it under its name (one that
+> shadows another is renamed, `§going_8p`), so the look-up always failed. Renaming
+> the variables made such a program compile: `zacc` in place of `acc` did.
+
+```pebble
+for( const x of xs ) {
+    let going = true;
+    while( going ) {
+        if( acc < x ) { acc = acc + 1; } else { going = false; }   // `acc` sorts before `going`
+    }
+}   // variable 'going' not found in the context; with `zacc` in place of `acc`, it compiled
+```
