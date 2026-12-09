@@ -44,6 +44,20 @@ bytes as with 0.6.2 on every system.
   0.6.0, on the two bugs above), and for the first time the source map demo and the golden
   tests of the examples, which come after them.
 
+### PEBBLE_BUGS 90 to 95, one line each
+
+Six defects found with 0.6.2 in nested loops that reassign variables, lambdas that shadow
+and long chains of bindings, two of which made the compiler emit wrong code: a loop could
+start from, or read inside, values computed from the variables it reassigns (PEBBLE_BUGS
+92, 93). Recompile and compare: a script that changes is one that had a loop or a lambda
+of those shapes (the entries say exactly which).
+
+The repro, the root cause and the fix of each are in `PEBBLE_BUGS.md`, and the tests in
+`compiler.loopAndDeepTermBugs.0_6_2.test.ts`.
+
+- **92**: wrong code: a loop started from values recomputed from the latest values of the variables they read.
+- **93**: wrong code: a value read in a loop, or in a lambda, read the loop's or the lambda's variable of the name it read.
+
 ## v0.6.2
 
 `match` and `case` on an integer, `fail` as an arm of an expression, and one statement with

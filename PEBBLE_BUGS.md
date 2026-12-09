@@ -2750,3 +2750,113 @@ spelling; a data constant with maps and lists reads back);
 `plutus-data/src/__tests__/Data.toString.test.ts` (27 tests run where 16 did).
 Three assertions in plutus-machine's `evalAsync.test.ts` spelled the old
 `(con boolean …)` and were updated.
+
+## BUGs 90–95 — nested loops, lambdas that shadow, long chains of bindings: found with the published 0.6.2 (2026-12-09)
+
+Programs written with `@harmoniclabs/pebble` 0.6.2 that have long straight-line arithmetic
+(chains of `const`s, each computed from the ones before), loops nested in loops that
+reassign the variables they carry, and lambdas whose parameters or variables are named as
+variables of the enclosing function. Six defects; two of them made the compiler emit wrong
+code (92, 93). Each has a minimal program in `compiler.loopAndDeepTermBugs.0_6_2.test.ts`.
+
+### BUG 92 — CRITICAL (wrong code): a loop started from values recomputed from the latest values of what they read — FIXED (2026-12-09)
+
+> **FIXED.** Expressify turns every variable into a constant per assignment (SSA):
+> a read of a variable is resolved, where it is, to the value it holds there — a
+> letted value (`TirLettedExpr`, the expression it was given, already resolved), or
+> a parameter of the function being compiled. A loop becomes a recursive function
+> called with the values of the variables it reassigns. `expressifyForStmt` built
+> that call from values `getBranchStmtReturnType` had already resolved, and passed
+> them through `expressifyVars` a second time; and `expressifyVars` resolved again
+> what a letted value reads (`expr.expr = expressifyVars( ctx, expr.expr )`).
+> Resolving is not idempotent: `setNewVariableName` points every earlier name of a
+> variable to its newest one, so a second resolution reads each variable at its
+> LATEST value. A value taken before an assignment was recomputed from the value
+> after it.
+>
+> A letted value is resolved once, where it is introduced (all of them are made by
+> expressify, from expressions it has resolved): `expressifyVars` returns a
+> `TirLettedExpr` as it is now, and `expressifyForStmt` resolves only the
+> initializers of the `for` statement's own declarations, which are source
+> expressions.
+>
+> **Which programs were miscompiled.** A loop L that reassigns a variable `v`
+> (anywhere in its body, nested loops and branches included), where:
+>
+> 1. before L, `v` was given a value that reads a variable `w` — directly, or
+>    through `const`s and `let`s computed from `w`;
+> 2. where `v` got that value, `w` was held as a parameter: a parameter of the
+>    function (a `let` parameter), a variable that an enclosing loop reassigns
+>    (`v` computed in that loop's body before `w` was reassigned there), or the
+>    result of an earlier `if`, `match` or loop that reassigned `w`;
+> 3. `w` was reassigned after that and before L (for the third kind, in the same
+>    block).
+>
+> L then started from `v` computed with the value `w` has when L starts. Without a
+> loop that reassigns `v` nothing was recomputed: a value only read, or read after
+> its source changed, was right. The probe used to find the cases in existing
+> contracts emulates exactly this.
+
+```pebble
+while( !ii.isEmpty() ) {
+    let n = ii.head();
+    ii = ii.tail();
+    let d = 3;
+    while( d > 0 ) { n = n * 2; d = d - 1; }   // started from ii.tail().head()
+    acc = acc * 1000 + n;
+}
+```
+
+With `[3, 5]` the script failed (`headList` of an empty list) where 24040 was
+expected; with a list one longer than the loop takes, it returned a wrong number
+(40000). A `let` parameter: `let n = w * 10; w = w + 1; while( … ) { n = n + 1; … }`
+returned 22 for `w = 1`, not 12.
+
+### BUG 93 — CRITICAL (wrong code): a value computed before a loop or a lambda read that loop's, or that lambda's, variable of the same name — FIXED (2026-12-09)
+
+> **FIXED.** A letted value holds the expression it was computed from, and that
+> names the parameters it read; TIR is converted to IR at each place the value is
+> read, and `ToIRTermCtx` resolves a name to the innermost variable of that name.
+> Two kinds of function hand such values to a scope of their own:
+>
+> - the function a loop becomes (`expressifyForStmt`): its parameters were named as
+>   the variables it carries. A value computed before the loop from a variable the
+>   loop reassigns, read inside the loop, read the loop's current value of it;
+> - a lambda: the AST compiler gives a declaration a name of its own when it
+>   shadows a variable of the same function (`shadowsFunctionLocal`), but not when
+>   it shadows one of an enclosing function, on the ground that "closures get their
+>   own context". A value of the enclosing function read inside the lambda does
+>   not: a lambda's parameter, a `case` binding in it, or a variable of it, named as
+>   a variable the value read, took the read over.
+>
+> Both are named apart now: each parameter of a loop function has a name of its own
+> (`ExpressifyCtx.setFuncParamFor` maps the variable to it), and a declaration that
+> shadows a variable of an enclosing function is renamed as one that shadows a
+> variable of its own function. Nothing else changes: a name the source reads is
+> resolved as before, and the IR binds by symbol.
+>
+> **Which programs were miscompiled.** A value — a `const`, or a value a `let`
+> holds — computed from a variable `w` that was, there, a parameter of the function
+> or a variable an enclosing loop reassigns, and read:
+>
+> 1. inside a loop that reassigns `w` (its condition, its body or its update): it
+>    read `w` as the loop has it in that iteration; or
+> 2. inside a lambda, in the scope of a parameter of the lambda, of a `case` or
+>    `match` binding in it, or of a variable it declares and a loop in it
+>    reassigns, named as `w`: it read that variable.
+
+```pebble
+// the lengths of the runs of equal values: [ 1, 1, 2, 3, 3, 3 ] -> 213
+while( !rest.isEmpty() ) {
+    const b = rest.head();
+    let k = 0;
+    while( !rest.isEmpty() && rest.head() == b ) {   // compared rest.head() with itself
+        rest = rest.tail();
+        k = k + 1;
+    }
+    n = n * 10 + k;
+}                                                    // returned 6
+
+const y = x + 1;
+const f = ( x: int ): int => x + y;                  // f( 10 ) was 10 + 11
+```

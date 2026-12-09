@@ -259,11 +259,15 @@ export function expressifyVars(
         return expr;
     }
 
-    if( expr instanceof TirLettedExpr ) {
-        const modifiedExpr = expressifyVars( ctx, expr.expr );
-        expr.expr = modifiedExpr;
-        return expr;
-    }
+    // A letted value is resolved ONCE, where it is introduced: every letted is made
+    // by this pass (`ExpressifyCtx.introduceLettedConstant`), from an expression this
+    // function has already resolved. Resolving it again reads every variable it names
+    // at the variable's LATEST value — `setNewVariableName` points every older name of
+    // a variable to its newest one — so a value taken before an assignment was
+    // recomputed from the value after it. The start of a loop did exactly that: in
+    // `let n = ii.head(); ii = ii.tail(); while( … ) { n = n * 2; … }` the loop started
+    // from `ii.tail().head()` (PEBBLE_BUGS 92).
+    if( expr instanceof TirLettedExpr ) return expr;
 
     if( expr instanceof TirFromDataExpr ) {
         const modifiedExpr = expressifyVars( ctx, expr.dataExpr );
