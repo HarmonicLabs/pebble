@@ -296,6 +296,9 @@ export class ExpressifyCtx
             name,
             result
         );
+        // what the value reads, known before a value that reads this one asks
+        // (see `TirLettedExpr.deps`)
+        result.deps();
         return result.clone() as TirLettedExpr;
     }
 

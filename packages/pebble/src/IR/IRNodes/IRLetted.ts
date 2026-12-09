@@ -1,3 +1,4 @@
+import { cloneIR, hashDescendants } from "../utils/iterativeTree";
 import { IRMetadata } from "../interfaces/IRMetadata";
 import { Cloneable } from "@harmoniclabs/cbor/dist/utils/Cloneable";
 import { freezeAll } from "@harmoniclabs/obj-utils";
@@ -155,6 +156,7 @@ export class IRLetted
     get hash(): IRHash
     {
         if( isIRHash( this._hash ) ) return this._hash;
+        hashDescendants( this );
 
         this._hash = hashIrData(
             concatUint8Arr(
@@ -227,9 +229,17 @@ export class IRLetted
 
     clone(): IRLetted
     {
+        // copies its terms without going down them by recursion (see `cloneIR`)
+        return cloneIR( this );
+    }
+    /** a copy of this node holding `children` (copies of its own, in the order of `children()`) */
+    /** `clone` took the name (hence the hash) before copying the value */
+    beforeClone(): symbol { return this.name; }
+    cloneWith( children: IRTerm[], name: symbol = this.name ): IRLetted
+    {
         return new IRLetted(
-            this.name,
-            this.value.clone(),
+            name,
+            children[0],
             { ...this.meta },
             this._hash
         );
@@ -267,12 +277,35 @@ export function getSortedLettedSet( lettedTerms: LettedSetEntry[] ): LettedSetEn
      * 
      *      m = number of terms passed
      *      d = number of unique dependencies among the passed terms
+     *
+     * Each term not in the set yet is added after its dependencies (the letted terms in its
+     * value), with a stack of its own: a chain of letted values each holding the next was a
+     * recursion as deep as the chain (PEBBLE_BUGS 95). The order is the recursion's.
      */
     function addToSet( _terms: LettedSetEntry[] ): void
     {
-        for( let i = 0; i < _terms.length; i++ )
+        const stack: { terms: LettedSetEntry[], i: number, adding?: LettedSetEntry, addingName?: symbol }[] = [
+            { terms: _terms, i: 0 }
+        ];
+        while( stack.length > 0 )
         {
-            const thisLettedEntry = _terms[i]; 
+            const top = stack[ stack.length - 1 ];
+            if( top.adding !== undefined )
+            {
+                // its dependencies are in the set: the term after them
+                idxOfSymbol.set( top.addingName!, set.length );
+                set.push({
+                    letted: top.adding.letted,
+                    nReferences: top.adding.nReferences
+                });
+                top.adding = undefined;
+                top.addingName = undefined;
+                top.i++;
+                continue;
+            }
+            if( top.i >= top.terms.length ) { stack.pop(); continue; }
+
+            const thisLettedEntry = top.terms[ top.i ];
             const thisHash = thisLettedEntry.letted.name;
 
             const idxInSet = idxOfSymbol.get( thisHash ) ?? -1;
@@ -280,13 +313,9 @@ export function getSortedLettedSet( lettedTerms: LettedSetEntry[] ): LettedSetEn
             {
                 // add dependencies first
                 // dependencies don't have references to the current letted
-                addToSet( getLettedTerms( thisLettedEntry.letted.value ) );
-
-                idxOfSymbol.set( thisHash, set.length );
-                set.push({
-                    letted: thisLettedEntry.letted,
-                    nReferences: thisLettedEntry.nReferences
-                });
+                top.adding = thisLettedEntry;
+                top.addingName = thisHash;
+                stack.push({ terms: getLettedTerms( thisLettedEntry.letted.value ), i: 0 });
             }
             else
             {
@@ -295,6 +324,7 @@ export function getSortedLettedSet( lettedTerms: LettedSetEntry[] ): LettedSetEn
                 entry.letted.meta.forceHoist = 
                     entry.letted.meta.forceHoist || 
                     thisLettedEntry.letted.meta.forceHoist;
+                top.i++;
             }
         }
     }

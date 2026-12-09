@@ -1,3 +1,4 @@
+import { cloneIR, hashDescendants } from "../utils/iterativeTree";
 import { inheritRange } from "../sourceMap/irRanges";
 import { Cloneable } from "@harmoniclabs/cbor/dist/utils/Cloneable";
 import { BasePlutsError } from "../../utils/BasePlutsError";
@@ -41,6 +42,10 @@ export class IRDelayed
         this._hash = isIRHash( _unsafeHash ) ? _unsafeHash : undefined;
     }
 
+    /** what `ToUplcCtx.convert` converts first: the delayed term */
+    uplcChildren( ctx: ToUplcCtx ): [ IRTerm, ToUplcCtx ][] { return [ [ this.delayed, ctx ] ]; }
+    /** this node's UPLC term from the conversion of the delayed term */
+    uplcBuild( converted: UPLCTerm[] ): UPLCTerm { return new Delay( converted[0] ); }
     toUPLC(ctx: ToUplcCtx): UPLCTerm {
         return new Delay( ctx.convert( this.delayed ) );
     }
@@ -49,6 +54,7 @@ export class IRDelayed
     get hash(): IRHash
     {
         if( isIRHash( this._hash ) ) return this._hash;
+        hashDescendants( this );
 
         this._hash = hashIrData(
             concatUint8Arr(
@@ -110,8 +116,14 @@ export class IRDelayed
 
     clone(): IRDelayed
     {
+        // copies its terms without going down them by recursion (see `cloneIR`)
+        return cloneIR( this );
+    }
+    /** a copy of this node holding `children` (copies of its own, in the order of `children()`) */
+    cloneWith( children: IRTerm[] ): IRDelayed
+    {
         const cloned = new IRDelayed(
-            this.delayed.clone(),
+            children[0],
             this._hash
         );
         Object.assign( cloned.meta, this.meta );

@@ -105,6 +105,8 @@ export class IRVar
 
     children(): IRTerm[] { return []; }
 
+    /** a leaf has no children: its copy (see `cloneIR`) */
+    cloneWith( _children: unknown[] ): IRVar { return this.clone(); }
     clone(): IRVar
     {
         const cloned = new IRVar(

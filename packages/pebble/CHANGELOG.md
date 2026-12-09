@@ -55,10 +55,12 @@ of those shapes (the entries say exactly which).
 The repro, the root cause and the fix of each are in `PEBBLE_BUGS.md`, and the tests in
 `compiler.loopAndDeepTermBugs.0_6_2.test.ts`.
 
+- **90**: a chain of values each read by the next two compiled in time exponential in its length: the copies expressify made are gone; the backend's are not (open, see `PEBBLE_BUGS.md`).
 - **91**: `for( ; i < n; )` and `for( ;; )`: a missing part failed, with no diagnostic, and the function holding the loop vanished.
 - **92**: wrong code: a loop started from values recomputed from the latest values of the variables they read.
 - **93**: wrong code: a value read in a loop, or in a lambda, read the loop's or the lambda's variable of the name it read.
 - **94**: `from = …` (and `as`, `is`, `readonly`, `state`, … at the start of a statement) did not parse.
+- **95**: a chain of a thousand `const`s each read by the next overflowed the stack: the walks of a term keep their own stacks.
 
 ## v0.6.2
 

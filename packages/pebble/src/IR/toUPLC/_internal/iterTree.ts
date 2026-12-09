@@ -35,14 +35,21 @@ export function iterTree(
 {
     const has_shouldSkipNode = typeof shouldSkipNode === "function";
     const has_shouldExit = typeof shouldExit === "function";
-    /** `heldBy`: the term that was holding this one when it was added (none for the root) */
-    const stack: { term: IRTerm, dbn: number, heldBy?: IRTerm }[] = [{ term: _term, dbn: 0 }];
-    /** the depth each term that holds others was visited at: where to visit it again from */
-    const dbnOf = new Map<IRTerm, number>();
+    /**
+     * `heldBy`: the term that was holding this one when it was added (none for the root);
+     * `skip`: when the term is visited again because a term it holds was replaced, the terms
+     * it holds that the walk has just been all through (see below)
+     */
+    const stack: { term: IRTerm, dbn: number, heldBy?: IRTerm, skip?: Set<IRTerm> }[] = [{ term: _term, dbn: 0 }];
+    /**
+     * each term visited, as last visited: its depth (where to visit it again from) and the
+     * terms it held, in the order they were added to the stack
+     */
+    const visitOf = new Map<IRTerm, { dbn: number, held: IRTerm[] }>();
 
     while( stack.length > 0 )
     {
-        const { term: t, dbn } = stack.pop()!;
+        const { term: t, dbn, skip } = stack.pop()!;
 
         if( has_shouldSkipNode && shouldSkipNode( t, dbn ) ) continue;
 
@@ -56,85 +63,66 @@ export function iterTree(
         if( modifiedParent && termParent !== undefined )
         {
             // what the parent was holding and is still waiting: not what it holds any more
-            while( stack.length > 0 && stack[ stack.length - 1 ].heldBy === termParent ) stack.pop();
+            const waiting = new Set<IRTerm>();
+            while( stack.length > 0 && stack[ stack.length - 1 ].heldBy === termParent ) waiting.add( stack.pop()!.term );
+            // the parent is visited again, with what it holds now; NOT the terms it held that
+            // the walk has been all through since the parent was visited (those after `t`, the
+            // order being last first): nothing in them changed, and every `fn` given here does
+            // nothing more to a term it has done its work on. Going all through them again
+            // made the walk quadratic in the depth of a term: the builtin of an application
+            // is visited after its argument, and an expression thousands of applications
+            // deep (a chain of `const`s each read by the next) was walked again from each one
+            // whose builtin was replaced (PEBBLE_BUGS 95)
+            const parentVisit = visitOf.get( termParent );
+            const walked = new Set<IRTerm>();
+            if( parentVisit !== undefined )
+            {
+                for( const held of parentVisit.held )
+                {
+                    if( held !== t && !waiting.has( held ) ) walked.add( held );
+                }
+            }
             // restart from the parent
-            stack.push({ term: termParent, dbn: dbnOf.get( termParent ) ?? dbn - negDbn, heldBy: termParent.parent });
+            stack.push({ term: termParent, dbn: parentVisit?.dbn ?? dbn - negDbn, heldBy: termParent.parent, skip: walked });
             continue;
         }
 
-        dbnOf.set( t, dbn );
-
-        if( t instanceof IRApp )
+        // what `t` holds, in the order to add to the stack, and their depth
+        let held: IRTerm[];
+        let heldDbn = dbn;
+        if( t instanceof IRApp ) held = [ t.fn, t.arg ];
+        else if( t instanceof IRCase )
         {
-            stack.push(
-                { term: t.fn, dbn, heldBy: t },
-                { term: t.arg, dbn, heldBy: t }
-            );
-            continue;
+            held = [ t.constrTerm ];
+            for( let i = 0; i < t.continuations.length; i++ ) held.push( t.continuations[i] );
         }
-
-        if( t instanceof IRCase )
+        else if( t instanceof IRConstr ) held = Array.from( t.fields );
+        else if( t instanceof IRDelayed ) held = [ t.delayed ];
+        else if( t instanceof IRForced ) held = [ t.forced ];
+        else if( t instanceof IRFunc || t instanceof IRRecursive )
         {
-            stack.push(
-                { term: t.constrTerm, dbn, heldBy: t },
-                ...Array.from( t.continuations ).map( cont =>
-                    ({ term: cont, dbn, heldBy: t as IRTerm })
-                )
-            );
-            continue;
+            held = [ t.body ];
+            heldDbn = dbn + t.arity;
         }
-        if( t instanceof IRConstr )
-        {
-            stack.push(
-                ...Array.from( t.fields ).map( f =>
-                    ({ term: f, dbn, heldBy: t as IRTerm })
-                )
-            );
-            continue;
-        }
-
-        if( t instanceof IRDelayed )
-        {
-            stack.push({ term: t.delayed, dbn, heldBy: t })
-            continue;
-        }
-
-        if( t instanceof IRForced )
-        {
-            stack.push({ term: t.forced, dbn, heldBy: t });
-            continue;
-        }
-
-        if( t instanceof IRFunc )
-        {
-            stack.push({ term: t.body, dbn: dbn + t.arity, heldBy: t });
-            continue;
-        }
-
-        if( t instanceof IRRecursive )
-        {
-            stack.push({ term: t.body, dbn: dbn + t.arity, heldBy: t });
-            continue;
-        }
-
-        if( t instanceof IRHoisted )
+        else if( t instanceof IRHoisted )
         {
             // 0 because hoisted are closed
             // for hoisted we keep track of the depth inside the term
-            stack.push({ term: t.hoisted, dbn: 0, heldBy: t });
-            continue;
+            held = [ t.hoisted ];
+            heldDbn = 0;
         }
+        // same stuff as the hoisted terms
+        // the only difference is that depth is then incremented
+        // once the letted term reaches its final position
+        else if( t instanceof IRLetted ) held = [ t.value ];
+        else held = t.children();
 
-        if( t instanceof IRLetted )
+        visitOf.set( t, { dbn, held } );
+        for( let i = 0; i < held.length; i++ )
         {
-            // same stuff as the hoisted terms
-            // the only difference is that depth is then incremented
-            // once the letted term reaches its final position
-            stack.push({ term: t.value, dbn, heldBy: t });
-            continue;
+            if( skip !== undefined && skip.has( held[i] ) ) continue;
+            stack.push({ term: held[i], dbn: heldDbn, heldBy: t });
         }
-
-        stack.push(...t.children().map( c => ({ term: c, dbn, heldBy: t as IRTerm }) ) );
     }
     sanifyTree( _term );
 }

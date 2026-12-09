@@ -2759,6 +2759,58 @@ reassign the variables they carry, and lambdas whose parameters or variables are
 variables of the enclosing function. Six defects; two of them made the compiler emit wrong
 code (92, 93). Each has a minimal program in `compiler.loopAndDeepTermBugs.0_6_2.test.ts`.
 
+### BUG 90 — HIGH (compile time): exponential in a chain of values each read more than once — PARTLY FIXED, OPEN in the backend (2026-12-09)
+
+> **What it is.** A `const` is a letted value: it holds the expression it was given, and
+> every read of it is the value, which the backend shares again by hashing (`handleLetted`
+> binds once the occurrences with the same hash). Every read was a COPY of the value, made
+> with copies of the values it reads in turn. A value read by the next two
+> (`v_i = f( v_{i-1}, v_{i-2} )`) is copied as often as there are paths to it: the number
+> of copies grows as the Fibonacci numbers, by about 1.62 per link. 32 links ran the
+> compiler out of 3 GB; a chain of sums each reading the last sum eight times, out of 4 GB.
+> The copies were made at two levels:
+>
+> - **expressify** (`TirLettedExpr.cloneAtUse`): each use took a deep copy of the value,
+>   with the values it reads. **Fixed**: the value is resolved once and never changed after
+>   (BUG 92; `expr` is readonly now), and every use shares it. The cost of expressify on
+>   such a chain is linear (`compiler.loopAndDeepTermBugs.0_6_2.test.ts`, BUG 90: 87,845 TIR
+>   objects for 20 links before, under 1,200 after). This is also what made a chain read
+>   once quadratic (BUG 95).
+> - **the IR** (`TirLettedExpr.toIR`): a value is converted where it is read, and an
+>   `IRLetted` holds its value at each occurrence, nested values included. That is how the
+>   backend works: the passes before `handleLetted` rewrite letted values where they are,
+>   some according to where they are (`rewriteHeadTailInCaseConsAndReturnRoot` and
+>   `introduceCaseForDualHeadTailAndReturnRoot` replace `headList( L )` inside the
+>   `case L of cons h t` they are in; `eliminateDataRoundTripsAndReturnRoot` resolves the
+>   head of an application through the bindings around it), and `handleLetted` merges the
+>   copies that came out equal. **Not fixed**: the IR handed to the backend is still a tree
+>   with a copy of a value at each path to it, and both its construction and every pass
+>   over it are exponential in such a chain.
+>
+> **What fixing the backend takes.** A letted value shared by its occurrences (a DAG), with:
+> every walk of the backend visiting a shared value once (some fifty traversal and mutation
+> sites); a copy made of a shared value where a pass rewrites it according to its context
+> (the three passes above), so that occurrences in different contexts still diverge as
+> they do now; and `handleLetted` copying a shared value where it inlines or binds it. The
+> scripts must come out the same bytes: the decisions of `handleLetted` depend on the
+> copies the passes made. Not done here.
+>
+> Measured (a chain `v_i = ( v_{i-1} * v_{i-2} + i ) % P`, one at a time under a 7 GB cap):
+>
+> | links | 0.6.2 | now |
+> |---|---|---|
+> | 24 (an exported function) | 37 s, 1.2 GB (expressify 1.7 s; the backend 34 s) | 33 s, 1.3 GB (expressify 4 ms; the backend 32 s) |
+> | 32 (the reproduction, a `test`) | out of memory (6.5 GB of heap) after 42 s | out of memory after 62 s |
+>
+> The backend's time grows by 1.62 a link with either compiler: 32 links stay out of reach.
+
+```pebble
+const v2 = ( v1 * v0 + 2 ) % P;
+const v3 = ( v2 * v1 + 3 ) % P;   // each value read by the next two
+// …
+const v32 = ( v31 * v30 + 32 ) % P;
+```
+
 ### BUG 91 — MEDIUM: a `for` statement without an initializer, or without a condition — FIXED (2026-12-09)
 
 > **FIXED.** The three parts of `for( init; condition; update )` may each be left
@@ -2897,4 +2949,65 @@ const f = ( x: int ): int => x + y;                  // f( 10 ) was 10 + 11
 ```pebble
 let from = 0;
 for( const x of xs ) { from = from + x; }   // Statement expected.
+```
+
+### BUG 95 — MEDIUM: a term thousands of terms deep overflowed the stack — FIXED (2026-12-09)
+
+> **FIXED.** Straight-line code whose values form a chain (`const a1 = a0 * 5 % p; const a2
+> = a1 * 5 % p; …`, each read once, by the next) is an expression as deep as the chain once
+> its values are inlined: a thousand `const`s are some five thousand IR terms deep. Every
+> walk on the way went down a term by calling itself once per term: "Maximum call stack
+> size exceeded" (from about 1,000 links; a chain of 400 compiled). The walks, each with a
+> stack of its own now, in the order of the recursion it replaces:
+>
+> - expressify: the copy of a value per use (now shared: BUG 90), quadratic as well;
+> - `TirLettedExpr.deps` (the variables a value reads: computed once per value, as it is
+>   made) and `TirLettedExpr.toIR` (a letted read inside the value of another, in the same
+>   scope, is converted from a worklist: a placeholder stands in until then; a copy made
+>   of one meanwhile is filled as it is, and IR evaluated at compile time is converted
+>   whole first, `toIRComplete`);
+> - the hash and the copy of every IR node (`hashDescendants`, `cloneIR`,
+>   `IR/utils/iterativeTree.ts`), `sanifyTree`, `eliminateDataRoundTripsAndReturnRoot`,
+>   `removeUnusedVarsAndReturnRoot`, `introduceCaseForDualHeadTailAndReturnRoot`,
+>   `replaceHoistedWithLetted`, `getSortedLettedSet`, `handleRecursiveTerms`, and the
+>   conversion to UPLC (`ToUplcCtx.convert`, from each node's `uplcChildren`/`uplcBuild`);
+> - and `iterTree`, iterative already, walked again all the terms a parent held each time a
+>   term it held was replaced: quadratic in the depth (17 s of `replaceNatives` for 3,000
+>   links). The parent visited again does not enter the terms it held that the walk has just
+>   been all through.
+>
+> Every script of this repository's examples (12) and 48 existing scripts of downstream
+> projects, 60 in all, compile to the same bytes as with 0.6.2, and the suite passes. In
+> the same time, too: a 15 kB script in 18.2 s (0.6.2: 18.3 s), an 8 kB one in 9.5 s (9.3
+> s), medians of three runs, with the same largest heap (213 MB before a collection, for
+> the second). A first version of these walks
+> took 10% more: a stack entry, a closure and a list of children per term, and the hash of
+> every term entered its children again; they keep plain arrays now, and the hash of a term
+> computed by `hashDescendants` does not walk again.
+>
+> **What is left.** `handleLetted` handles one letted value per round and looks at the whole
+> term each round: quadratic in the number of values in such a chain (33 s for 2,000, 14
+> min for 10,000). `inlineSingleUseLetBindings` counts the uses of each binding over the
+> whole body it is in, quadratic as well (65 s for 10,000). And `@harmoniclabs/uplc` (2.0.9) checks the result
+> (`isClosedTerm`) and writes it (`UPLCEncoder.encodeTerm`) by recursions of its own, which
+> overflow from some 7,000 nested applications (3,000 additions nested in one another pass,
+> 4,000 do not), about 2,000 such `const`s
+> (`src/UPLCTerm/UPLCTerm.ts` `_isClosedTerm`, `src/UPLCEncoder/UPLCEncoder.ts`
+> `encodeTerm`; not this package: reported, not changed). `@harmoniclabs/plutus-machine`
+> (3.1.0) evaluates such a term (40,000 nested additions).
+>
+> Measured (one at a time, under a 7 GB cap, on a shared machine at a load of about 30):
+>
+> | chain of `const`s each read once, by the next | 0.6.2 | now |
+> |---|---|---|
+> | 1,000 (the reproduction, a `test`) | fails in 1.4 s, "Maximum call stack size exceeded" (392 MB) | passes in 4.2 s (138 MB) |
+> | 1,500, with a source map | fails: "Maximum call stack size exceeded", converting to IR | 16,885 bytes in 13 s (248 MB) |
+> | 2,000 (an exported function) | fails in 3.5 s, "Maximum call stack size exceeded", converting to IR (1.2 GB) | every pass of the compiler and the conversion to UPLC, 36 s (`handleLetted` 33 s of it); then `@harmoniclabs/uplc`'s `isClosedTerm` overflows (271 MB) |
+> | 10,000 (an exported function) | out of memory (6.5 GB of heap) in expressify, after 40 s | every pass of the compiler and the conversion to UPLC, 15 min (`handleLetted` 14 min of it, `inlineSingleUseLetBindings` 65 s); then `isClosedTerm` overflows (604 MB) |
+
+```pebble
+const a0 = 3;
+const a1 = a0 * 5 % 1000003;
+// … a thousand of them
+const a1000 = a999 * 5 % 1000003;   // backend error: Maximum call stack size exceeded
 ```

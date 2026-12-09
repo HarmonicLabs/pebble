@@ -1,3 +1,4 @@
+import { forEachPostOrder } from "../../utils/iterativeTree";
 import { IRHash, irHashToHex } from "../../IRHash";
 import { currentCompilationCtx } from "../../CompilationCtx";
 import { IRFunc } from "../../IRNodes";
@@ -10,12 +11,14 @@ import { _modifyChildFromTo } from "../_internal/_modifyChildFromTo";
 import { findAll } from "../_internal/findAll";
 import { sanifyTree } from "./sanifyTree";
 
-export function replaceHoistedWithLetted( term: IRTerm ): void
+export function replaceHoistedWithLetted( root: IRTerm ): void
 {
-    // children first
-    const children = term.children();
-    for( const c of children ) replaceHoistedWithLetted( c );
+    // children first (a walk of its own stack: PEBBLE_BUGS 95)
+    forEachPostOrder( root, replaceIfHoisted );
+}
 
+function replaceIfHoisted( term: IRTerm ): void
+{
     // then check if hoisted
     if(!( term instanceof IRHoisted )) return;
 

@@ -1,3 +1,4 @@
+import { cloneIR, hashDescendants } from "../utils/iterativeTree";
 import { inheritRange } from "../sourceMap/irRanges";
 import { noteLambdaBinding } from "../sourceMap/irDebug";
 import { Cloneable } from "@harmoniclabs/cbor/dist/utils/Cloneable";
@@ -44,6 +45,20 @@ export class IRFunc
         this._hash = isIRHash( _unsafeHash ) ? _unsafeHash : undefined;
     }
 
+    /** what `ToUplcCtx.convert` converts first: the body, in a scope binding the parameters */
+    uplcChildren( ctx: ToUplcCtx ): [ IRTerm, ToUplcCtx ][] { return [ [ this._body, ctx.newChild( this.params ) ] ]; }
+    /** this node's UPLC term from the conversion of its body */
+    uplcBuild( converted: UPLCTerm[] ): UPLCTerm {
+        const arity = this.params.length;
+        let result = converted[0];
+        // the innermost lambda binds the last parameter
+        for( let i = 0; i < arity; i++ )
+        {
+            result = new Lambda( result );
+            noteLambdaBinding( result, this.params[ arity - 1 - i ] );
+        }
+        return result;
+    }
     toUPLC( ctx: ToUplcCtx ): UPLCTerm {
         ctx = ctx.newChild( this.params );
         const arity = this.params.length;
@@ -63,6 +78,7 @@ export class IRFunc
     get hash(): IRHash
     {
         if( isIRHash( this._hash ) ) return this._hash;
+        hashDescendants( this );
 
         this._hash = hashIrData(
             concatUint8Arr(
@@ -127,9 +143,15 @@ export class IRFunc
 
     clone(): IRFunc
     {
+        // copies its terms without going down them by recursion (see `cloneIR`)
+        return cloneIR( this );
+    }
+    /** a copy of this node holding `children` (copies of its own, in the order of `children()`) */
+    cloneWith( children: IRTerm[] ): IRFunc
+    {
         const cloned = new IRFunc(
             this.params, // .slice() in constructor
-            this._body.clone(),
+            children[0],
             // as every node does: a copy remembers the hash its original remembers. A term
             // that remembers its hash holds only terms that do (`invalidateHashesFrom`
             // counts on it: it stops at the first node that remembers nothing), and a
