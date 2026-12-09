@@ -40,6 +40,11 @@ export class TirWhileStmt
     
     deps(): string[]
     {
+        // sorted, each name once, as every `deps()` gives them: the block holding this
+        // statement takes its own variables out of them by a binary search. Its condition's
+        // names, then its body's, was out of order when the body read a name sorting before
+        // one the condition read, and a variable of the block was taken for one read from
+        // outside it (PEBBLE_BUGS 96)
         const deps = this.condition.deps().slice().sort();
         mergeSortedStrArrInplace( deps, this.body.deps().slice().sort() );
         return deps;
