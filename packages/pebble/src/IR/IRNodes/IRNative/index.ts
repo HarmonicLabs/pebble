@@ -129,6 +129,8 @@ export class IRNative
         this._parent = newParent;
     }
 
+    /** a leaf has no children: its copy (see `cloneIR`) */
+    cloneWith( _children: unknown[] ): IRNative { return this.clone(); }
     clone(): IRNative
     {
         const cloned = new IRNative( this.tag );

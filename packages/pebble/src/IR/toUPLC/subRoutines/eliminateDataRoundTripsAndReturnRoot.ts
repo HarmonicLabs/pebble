@@ -125,11 +125,43 @@ function rewriteOnce( term: IRTerm, env: Env ): IRTerm | undefined {
     return undefined;
 }
 
-export function eliminateDataRoundTripsAndReturnRoot( term: IRTerm ): IRTerm
+/**
+ * one step of the walk: visit a term in an environment, or — once the values a binding binds
+ * are visited — visit its body in the environment that binds them
+ */
+type WalkTask =
+    | { kind: "visit", term: IRTerm, env: Env }
+    | { kind: "body", body: IRTerm, env: Env, params: symbol[], values: () => IRTerm[] };
+
+/**
+ * Walks `root` carrying the lexical binding environment, rewriting every round trip it
+ * meets; returns the root, possibly replaced.
+ *
+ * The walk keeps its own stack: it was a recursion one call deep per term, and an
+ * expression thousands of terms deep (a chain of `const`s each read by the next, inlined)
+ * overflowed the JavaScript stack (PEBBLE_BUGS 95). The order is the recursion's where it
+ * matters: a term is rewritten before what it holds is visited, and the body of a binding
+ * is visited after the values it binds, in an environment that maps each parameter to its
+ * value AS REWRITTEN. Distinct subterms are independent, so the order among them is free.
+ */
+function walkAndRewrite( root: IRTerm ): IRTerm
 {
-    // recursive walk carrying the lexical binding environment.
-    // returns the (possibly replaced) node.
-    const walk = ( t: IRTerm, env: Env ): IRTerm => {
+    let result: IRTerm = root;
+    const stack: WalkTask[] = [{ kind: "visit", term: root, env: new Map() }];
+    while( stack.length > 0 )
+    {
+        const task = stack.pop()!;
+        if( task.kind === "body" )
+        {
+            const values = task.values();
+            const innerEnv = new Map( task.env );
+            for( let i = 0; i < task.params.length; i++ ) innerEnv.set( task.params[i], values[i] );
+            stack.push({ kind: "visit", term: task.body, env: innerEnv });
+            continue;
+        }
+
+        let t = task.term;
+        const env = task.env;
         // apply rules at this node until none fires
         for(;;) {
             const replacement = rewriteOnce( t, env );
@@ -139,6 +171,7 @@ export function eliminateDataRoundTripsAndReturnRoot( term: IRTerm ): IRTerm
             else replacement.parent = undefined;
             t = replacement;
         }
+        if( task.term === root ) result = t;
 
         // grouped binding: (case (constr 0 [v1..vn]) [(λ p1..pn body)])
         if(
@@ -151,28 +184,25 @@ export function eliminateDataRoundTripsAndReturnRoot( term: IRTerm ): IRTerm
         {
             const constr = t.constrTerm as IRConstr;
             const fn = t.continuations[0] as IRFunc;
-            const newFields: IRTerm[] = [];
-            for( let i = 0; i < constr.fields.length; i++ )
-                newFields.push( walk( constr.fields[i], env ) );
-            const innerEnv = new Map( env );
-            for( let i = 0; i < fn.params.length; i++ )
-                innerEnv.set( fn.params[i], newFields[i] );
-            walk( fn.body, innerEnv );
-            return t;
+            // the body after the fields: their rewrites replace them in `constr`
+            stack.push({ kind: "body", body: fn.body, env, params: fn.params.slice(), values: () => Array.from( constr.fields ) });
+            for( let i = constr.fields.length - 1; i >= 0; i-- )
+                stack.push({ kind: "visit", term: constr.fields[i], env });
+            continue;
         }
 
         // curried binding: [(λ p1..pn body) a1 .. an]
         if( t instanceof IRApp )
         {
-            const { head, args } = spineOf( t );
+            const app = t;
+            const { head, args } = spineOf( app );
             if( head instanceof IRFunc && head.params.length === args.length && args.length > 0 )
             {
-                const newArgs = args.map( a => walk( a, env ) );
-                const innerEnv = new Map( env );
-                for( let i = 0; i < head.params.length; i++ )
-                    innerEnv.set( head.params[i], newArgs[i] );
-                walk( head.body, innerEnv );
-                return t;
+                // the body after the arguments: their rewrites replace them in the spine
+                stack.push({ kind: "body", body: head.body, env, params: head.params.slice(), values: () => spineOf( app ).args });
+                for( let i = args.length - 1; i >= 0; i-- )
+                    stack.push({ kind: "visit", term: args[i], env });
+                continue;
             }
         }
 
@@ -181,20 +211,25 @@ export function eliminateDataRoundTripsAndReturnRoot( term: IRTerm ): IRTerm
         {
             const innerEnv = new Map( env );
             for( const p of t.params ) innerEnv.delete( p );
-            walk( t.body, innerEnv );
-            return t;
+            stack.push({ kind: "visit", term: t.body, env: innerEnv });
+            continue;
         }
 
-        for( const child of t.children?.() ?? [] ) walk( child, env );
-        return t;
-    };
+        const children = t.children?.() ?? [];
+        for( let i = children.length - 1; i >= 0; i-- )
+            stack.push({ kind: "visit", term: children[i], env });
+    }
+    return result;
+}
 
+export function eliminateDataRoundTripsAndReturnRoot( term: IRTerm ): IRTerm
+{
     // run to a fixpoint: a cascade can expose new adjacencies above
     for( let i = 0; i < 8; i++ )
     {
         const before = term;
-        term = walk( term, new Map() );
-        // walk replaces in place via parents; the root only changes if the
+        term = walkAndRewrite( term );
+        // the walk replaces in place via parents; the root only changes if the
         // root itself was rewritten
         if( term === before ) break;
     }

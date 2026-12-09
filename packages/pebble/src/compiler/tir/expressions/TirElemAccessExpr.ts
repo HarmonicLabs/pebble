@@ -1,3 +1,4 @@
+import { toIRComplete } from "./TirLettedExpr";
 import { CEKConst, Machine } from "@harmoniclabs/plutus-machine";
 import { SourceRange } from "../../../ast/Source/SourceRange";
 import { IRConst } from "../../../IR/IRNodes/IRConst";
@@ -61,7 +62,8 @@ export class TirElemAccessExpr
     toIR( ctx: ToIRTermCtx ): IRTerm
     {
         let irArr = this.arrLikeExpr.toIR( ctx );
-        let irIndex = this.indexExpr.toIR( ctx );
+        // converted whole when it is evaluated (see `toIRComplete`)
+        let irIndex = this.indexExpr.isConstant ? toIRComplete( this.indexExpr, ctx ) : this.indexExpr.toIR( ctx );
         if( this.indexExpr.isConstant )
         {
             // nested pipeline run: isolate with a clone + a fresh

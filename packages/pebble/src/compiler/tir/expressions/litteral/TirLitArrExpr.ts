@@ -1,3 +1,4 @@
+import { toIRComplete } from "../TirLettedExpr";
 import { Machine, CEKConst } from "@harmoniclabs/plutus-machine";
 import { SourceRange } from "../../../../ast/Source/SourceRange";
 import { mergeSortedStrArrInplace } from "../../../../utils/array/mergeSortedStrArrInplace";
@@ -101,7 +102,8 @@ function constantList( elems: TirExpr[], elemsT: TirType, ctx: ToIRTermCtx ): IR
                 //   nodes from the DISCARDED nested tree — surfacing as
                 //   dangling `IRVar`s ("trying to increment use of variable
                 //   not in context") or an `invalid constant` here.
-                const ir = el.toIR( ctx ).clone();
+                // converted whole: it is evaluated (see `toIRComplete`)
+                const ir = toIRComplete( el, ctx ).clone();
                 let res = Machine.evalSimple(
                     withCompilationCtx( new CompilationCtx(), () =>
                         compileIRToUPLC( ir )

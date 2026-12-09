@@ -72,19 +72,33 @@ export function introduceCaseForDualHeadTailAndReturnRoot( term: IRTerm ): IRTer
     return term;
 }
 
-function processNode( node: IRTerm ): void
+function processNode( root: IRTerm ): void
 {
-    // Post-order: recurse into children first, then process this node.
-    for( const child of node.children() ) processNode( child );
-
-    if( node instanceof IRFunc )
+    // Post-order: children first, then this node. With a stack of its own (a term can be
+    // thousands of terms deep: PEBBLE_BUGS 95); a term's children are the ones it holds
+    // when it is entered, visited in order, as the recursion did.
+    const stack: { node: IRTerm, open: boolean }[] = [{ node: root, open: false }];
+    while( stack.length > 0 )
     {
-        // Avoid wrapping case-cons branches that the previous pass already
-        // optimized: if `node` is the cons continuation of an outer
-        // `IRCase(IRVar(L), [node, ...])`, then head(L)/tail(L) were
-        // already substituted; if any dual remains it's for a *different*
-        // list L', which we handle normally.
-        tryWrap( node );
+        const top = stack[ stack.length - 1 ];
+        if( !top.open )
+        {
+            top.open = true;
+            const children = top.node.children();
+            for( let i = children.length - 1; i >= 0; i-- ) stack.push({ node: children[i], open: false });
+            continue;
+        }
+        stack.pop();
+        const node = top.node;
+        if( node instanceof IRFunc )
+        {
+            // Avoid wrapping case-cons branches that the previous pass already
+            // optimized: if `node` is the cons continuation of an outer
+            // `IRCase(IRVar(L), [node, ...])`, then head(L)/tail(L) were
+            // already substituted; if any dual remains it's for a *different*
+            // list L', which we handle normally.
+            tryWrap( node );
+        }
     }
 }
 
@@ -214,52 +228,57 @@ function collectHeadTailUses(
     const uses = new Map<symbol, HeadTailUse[]>();
     const path: IRTerm[] = [];
 
-    function walk( node: IRTerm, locallyBound: Set<symbol> ): void
+    // a walk of its own stack (PEBBLE_BUGS 95), in the recursion's order: a term, then the
+    // terms it holds in order; `path` holds the terms entered and not yet left
+    const stack: { node: IRTerm, locallyBound: Set<symbol>, leave?: true }[] = [
+        { node: root, locallyBound: boundInOuterFunc }
+    ];
+    while( stack.length > 0 )
     {
-        path.push( node );
-        try
-        {
-            if( node instanceof IRFunc )
-            {
-                const next = new Set( locallyBound );
-                for( const p of node.params ) next.add( p );
-                walk( node.body, next );
-                return;
-            }
-            if( node instanceof IRRecursive )
-            {
-                const next = new Set( locallyBound );
-                next.add( node.name );
-                walk( node.body, next );
-                return;
-            }
-            if( node instanceof IRApp )
-            {
-                const fn = unwrap( node.fn );
-                const arg = node.arg;
-                if(
-                    fn instanceof IRNative
-                    && arg instanceof IRVar
-                    && !locallyBound.has( arg.name )
-                    && (
-                        fn.tag === IRNativeTag.headList
-                        || fn.tag === IRNativeTag.tailList
-                    )
-                ) {
-                    let ofList = uses.get( arg.name );
-                    if( !ofList ) uses.set( arg.name, ofList = [] );
-                    ofList.push({ isHead: fn.tag === IRNativeTag.headList, path: path.slice() });
-                    // do not descend further — this is a leaf for our purposes
-                    return;
-                }
-                // generic descent
-            }
-            for( const c of node.children() ) walk( c, locallyBound );
-        }
-        finally { path.pop(); }
-    }
+        const { node, locallyBound, leave } = stack.pop()!;
+        if( leave ) { path.pop(); continue; }
 
-    walk( root, boundInOuterFunc );
+        path.push( node );
+        stack.push({ node, locallyBound, leave: true });
+
+        if( node instanceof IRFunc )
+        {
+            const next = new Set( locallyBound );
+            for( const p of node.params ) next.add( p );
+            stack.push({ node: node.body, locallyBound: next });
+            continue;
+        }
+        if( node instanceof IRRecursive )
+        {
+            const next = new Set( locallyBound );
+            next.add( node.name );
+            stack.push({ node: node.body, locallyBound: next });
+            continue;
+        }
+        if( node instanceof IRApp )
+        {
+            const fn = unwrap( node.fn );
+            const arg = node.arg;
+            if(
+                fn instanceof IRNative
+                && arg instanceof IRVar
+                && !locallyBound.has( arg.name )
+                && (
+                    fn.tag === IRNativeTag.headList
+                    || fn.tag === IRNativeTag.tailList
+                )
+            ) {
+                let ofList = uses.get( arg.name );
+                if( !ofList ) uses.set( arg.name, ofList = [] );
+                ofList.push({ isHead: fn.tag === IRNativeTag.headList, path: path.slice() });
+                // do not descend further — this is a leaf for our purposes
+                continue;
+            }
+            // generic descent
+        }
+        const children = node.children();
+        for( let i = children.length - 1; i >= 0; i-- ) stack.push({ node: children[i], locallyBound });
+    }
     return uses;
 }
 

@@ -1,3 +1,4 @@
+import { cloneIR, hashDescendants } from "../utils/iterativeTree";
 import { inheritRange } from "../sourceMap/irRanges";
 import { Cloneable } from "../../utils/Cloneable";
 import { ToJson } from "../../utils/ToJson";
@@ -65,6 +66,12 @@ export class IRCase
         this._hash = isIRHash( _unsafeHash ) ? _unsafeHash : undefined;
     }
 
+    /** what `ToUplcCtx.convert` converts first, in this order: the term matched, then each continuation */
+    uplcChildren( ctx: ToUplcCtx ): [ IRTerm, ToUplcCtx ][] {
+        return [ [ this.constrTerm, ctx ] as [ IRTerm, ToUplcCtx ] ].concat( Array.from( this.continuations, c => [ c, ctx ] as [ IRTerm, ToUplcCtx ] ) );
+    }
+    /** this node's UPLC term from the conversions of `uplcChildren` */
+    uplcBuild( converted: UPLCTerm[] ): UPLCTerm { return new Case( converted[0], converted.slice( 1 ) ); }
     toUPLC(ctx: ToUplcCtx): UPLCTerm {
         const constrTermUplc = ctx.convert( this.constrTerm );
         const continuationsUplc = mapArrayLike(
@@ -81,6 +88,7 @@ export class IRCase
     private _hash: IRHash | undefined;
     get hash(): IRHash {
         if( isIRHash( this._hash ) ) return this._hash;
+        hashDescendants( this );
 
         this._hash = hashIrData(
             concatUint8Arr(
@@ -139,6 +147,12 @@ export class IRCase
 
     clone(): IRCase
     {
+        // copies its terms without going down them by recursion (see `cloneIR`)
+        return cloneIR( this );
+    }
+    /** a copy of this node holding `children` (copies of its own, in the order of `children()`) */
+    cloneWith( children: IRTerm[] ): IRCase
+    {
         return new IRCase(
             // MUST be cloned like the continuations: passing the original
             // node re-parents it onto the clone, so pipeline mutations on
@@ -146,8 +160,8 @@ export class IRCase
             // still referencing it — this is how the shared module-level
             // FromData/ToData helpers got poisoned after their first use
             // (BUG 43, "only closed terms can be hoisted").
-            this.constrTerm.clone(),
-            mapArrayLike( this.continuations, f => f.clone() ),
+            children[0],
+            children.slice( 1 ),
             { ...this.meta },
             this._hash
         );

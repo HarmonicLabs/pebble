@@ -149,6 +149,8 @@ export class IRConst
         this._parent = newParent;
     }
 
+    /** a leaf has no children: its copy (see `cloneIR`) */
+    cloneWith( _children: unknown[] ): IRConst { return this.clone(); }
     clone(): IRConst
     {
         const cloned = new IRConst(

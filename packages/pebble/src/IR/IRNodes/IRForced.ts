@@ -1,3 +1,4 @@
+import { cloneIR, hashDescendants } from "../utils/iterativeTree";
 import { inheritRange } from "../sourceMap/irRanges";
 import { Cloneable } from "@harmoniclabs/cbor/dist/utils/Cloneable";
 import { BasePlutsError } from "../../utils/BasePlutsError";
@@ -39,6 +40,10 @@ export class IRForced
         this._hash = isIRHash( _unsafeHash ) ? _unsafeHash : undefined;
     }
 
+    /** what `ToUplcCtx.convert` converts first: the forced term */
+    uplcChildren( ctx: ToUplcCtx ): [ IRTerm, ToUplcCtx ][] { return [ [ this.forced, ctx ] ]; }
+    /** this node's UPLC term from the conversion of the forced term */
+    uplcBuild( converted: UPLCTerm[] ): UPLCTerm { return new Force( converted[0] ); }
     toUPLC(ctx: ToUplcCtx): UPLCTerm {
         return new Force( ctx.convert( this.forced ) );
     }
@@ -47,6 +52,7 @@ export class IRForced
     get hash(): IRHash
     {
         if( isIRHash( this._hash ) ) return this._hash;
+        hashDescendants( this );
 
         this._hash = hashIrData(
             concatUint8Arr(
@@ -108,8 +114,14 @@ export class IRForced
 
     clone(): IRForced
     {
+        // copies its terms without going down them by recursion (see `cloneIR`)
+        return cloneIR( this );
+    }
+    /** a copy of this node holding `children` (copies of its own, in the order of `children()`) */
+    cloneWith( children: IRTerm[] ): IRForced
+    {
         const cloned = new IRForced(
-            this.forced.clone(),
+            children[0],
             this._hash
         );
         Object.assign( cloned.meta, this.meta );

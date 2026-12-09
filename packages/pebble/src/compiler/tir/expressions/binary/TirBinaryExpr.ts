@@ -1,3 +1,4 @@
+import { toIRComplete } from "../TirLettedExpr";
 import { isObject } from "@harmoniclabs/obj-utils";
 import { TirExpr } from "../TirExpr";
 import { SourceRange } from "../../../../ast/Source/SourceRange";
@@ -903,7 +904,8 @@ export class TirShiftRightExpr
     
     toIR( ctx: ToIRTermCtx ): IRTerm
     {
-        let nIr: IRTerm = this.right.toIR( ctx );
+        // converted whole when it is evaluated (see `toIRComplete`)
+        let nIr: IRTerm = this.right.isConstant ? toIRComplete( this.right, ctx ) : this.right.toIR( ctx );
         if( this.right.isConstant )
         {
             const result = Machine.evalSimple( compileIRToUPLC( nIr ) );

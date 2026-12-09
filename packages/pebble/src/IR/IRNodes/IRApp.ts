@@ -1,3 +1,4 @@
+import { cloneIR, hashDescendants } from "../utils/iterativeTree";
 import { inheritRange } from "../sourceMap/irRanges";
 import { IIRTerm, IRTerm } from "../IRTerm";
 import { IHash } from "../interfaces/IHash";
@@ -51,6 +52,10 @@ export class IRApp
         this._hash = isIRHash( _unsafeHash ) ? _unsafeHash : undefined;
     }
 
+    /** what `ToUplcCtx.convert` converts first, in this order, each in its scope: the argument, then the function */
+    uplcChildren( ctx: ToUplcCtx ): [ IRTerm, ToUplcCtx ][] { return [ [ this._arg, ctx ], [ this._fn, ctx ] ]; }
+    /** this node's UPLC term from the conversions of `uplcChildren` */
+    uplcBuild( converted: UPLCTerm[] ): UPLCTerm { return new Application( converted[1], converted[0] ); }
     toUPLC( ctx: ToUplcCtx ): UPLCTerm {
         const arg = ctx.convert( this._arg );
         const fn = ctx.convert( this._fn );
@@ -61,6 +66,7 @@ export class IRApp
     get hash(): IRHash
     {
         if( isIRHash( this._hash ) ) return this._hash;
+        hashDescendants( this );
 
         this._hash = hashIrData(
             concatUint8Arr(
@@ -143,9 +149,15 @@ export class IRApp
 
     clone(): IRApp
     {
+        // copies its terms without going down them by recursion (see `cloneIR`)
+        return cloneIR( this );
+    }
+    /** a copy of this node holding `children` (copies of its own, in the order of `children()`) */
+    cloneWith( children: IRTerm[] ): IRApp
+    {
         return new IRApp(
-            this.fn.clone(),
-            this.arg.clone(),
+            children[0],
+            children[1],
             isObject( this._meta ) ? { ...this._meta } : undefined,
             this._hash
         );

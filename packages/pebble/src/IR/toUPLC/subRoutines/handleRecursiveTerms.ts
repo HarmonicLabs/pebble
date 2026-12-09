@@ -303,44 +303,51 @@ function tryDirectEntryRecursiveApp( term: IRTerm ): IRTerm | undefined
     return replacement;
 }
 
-export function handleRecursiveTerms( term: IRTerm ): void
+export function handleRecursiveTerms( root: IRTerm ): void
 {
-    if( term instanceof IRApp )
+    // a term before the terms it holds, in order, as the recursion this replaces; with a
+    // stack of its own (a term can be thousands of terms deep: PEBBLE_BUGS 95)
+    const stack: IRTerm[] = [ root ];
+    while( stack.length > 0 )
     {
-        if( tryDirectEntryRecursiveApp( term ) !== undefined ) return;
-    }
+        const term = stack.pop()!;
+        if( term instanceof IRApp )
+        {
+            if( tryDirectEntryRecursiveApp( term ) !== undefined ) continue;
+        }
+        if( term instanceof IRRecursive )
+        {
+            if( tryStaticArgumentTransform( term ) !== undefined ) continue;
 
-    if( term instanceof IRRecursive )
-    {
-        if( tryStaticArgumentTransform( term ) !== undefined ) return;
-
-        const bodyPtr = term.body;
-        const self = term.name;
-        _modifyChildFromTo(
-            term.parent!,
-            term,
-            new IRApp(
-                new IRHoisted(
-                    new IRFunc( [ recBody ],
-                        new IRApp( new IRVar( recBody ), new IRVar( recBody ) )
-                    )
-                ),
-                new IRFunc( [ self ], bodyPtr )
-            )
-        );
-        handleRecursiveTerms( bodyPtr );
-        return;
+            const bodyPtr = term.body;
+            const self = term.name;
+            _modifyChildFromTo(
+                term.parent!,
+                term,
+                new IRApp(
+                    new IRHoisted(
+                        new IRFunc( [ recBody ],
+                            new IRApp( new IRVar( recBody ), new IRVar( recBody ) )
+                        )
+                    ),
+                    new IRFunc( [ self ], bodyPtr )
+                )
+            );
+            stack.push( bodyPtr );
+            continue;
+        }
+        if( term instanceof IRSelfCall )
+        {
+            _modifyChildFromTo(
+                term.parent!,
+                term,
+                new IRApp( new IRVar( term.name ), new IRVar( term.name ) )
+            );
+            continue;
+        }
+        const children = getChildren( term );
+        for( let i = children.length - 1; i >= 0; i-- ) stack.push( children[i] );
     }
-    if( term instanceof IRSelfCall )
-    {
-        _modifyChildFromTo(
-            term.parent!,
-            term,
-            new IRApp( new IRVar( term.name ), new IRVar( term.name ) )
-        );
-        return;
-    }
-    getChildren( term ).forEach( handleRecursiveTerms );
 }
 
 export function handleRootRecursiveTerm( term: IRTerm ): IRTerm

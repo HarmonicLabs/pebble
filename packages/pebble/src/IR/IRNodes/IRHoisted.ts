@@ -1,3 +1,4 @@
+import { cloneIR, hashDescendants } from "../utils/iterativeTree";
 import { IRDelayed } from "./IRDelayed";
 import { IRMetadata } from "../interfaces/IRMetadata";
 import { BaseIRMetadata } from "./BaseIRMetadata";
@@ -116,6 +117,7 @@ export class IRHoisted
     get hash(): IRHash
     {
         if( isIRHash( this._hash ) ) return this._hash;
+        hashDescendants( this );
 
         this._hash = hashIrData(
             concatUint8Arr(
@@ -197,8 +199,14 @@ export class IRHoisted
 
     clone(): IRHoisted
     {
+        // copies its terms without going down them by recursion (see `cloneIR`)
+        return cloneIR( this );
+    }
+    /** a copy of this node holding `children` (copies of its own, in the order of `children()`) */
+    cloneWith( children: IRTerm[] ): IRHoisted
+    {
         return new IRHoisted(
-            this.value.clone(),
+            children[0],
             { ...this.meta },
             this._hash
         );
@@ -223,35 +231,52 @@ export class IRHoisted
 export function getSortedHoistedSet( hoistedTerms: HoistedSetEntry[] ): HoistedSetEntry[]
 {
     const set: HoistedSetEntry[] = [];
-    const hashesSet: IRHash[] = [];
+    /** hash -> index in `set` (a linear search for it made this quadratic in the occurrences) */
+    const idxOfHash = new Map<IRHash, number>();
      
     /**
-     * **O((n * m) * d)**
+     * **O(m * d)**
      * 
      * where
      * 
-     *      n = length of set
      *      m = number of terms passed
      *      d = number of unique dependencies among the passed terms
+     *
+     * Each term not in the set yet is added after its dependencies, with a stack of its own
+     * (a recursion one call deeper per dependency, and the terms spread as arguments, which
+     * a few hundred thousand of overflow: PEBBLE_BUGS 95). The order is the recursion's.
      */
-    function addToSet( ..._terms: HoistedSetEntry[] ): void
+    function addToSet( _terms: HoistedSetEntry[] ): void
     {
-        for( let i = 0; i < _terms.length; i++ )
+        const stack: { terms: HoistedSetEntry[], i: number, adding?: HoistedSetEntry, addingHash?: IRHash }[] = [
+            { terms: _terms, i: 0 }
+        ];
+        while( stack.length > 0 )
         {
-            const thisHoistedEntry = _terms[i]; 
+            const top = stack[ stack.length - 1 ];
+            if( top.adding !== undefined )
+            {
+                // its dependencies are in the set: the term after them
+                idxOfHash.set( top.addingHash!, set.length );
+                set.push( top.adding );
+                top.adding = undefined;
+                top.addingHash = undefined;
+                top.i++;
+                continue;
+            }
+            if( top.i >= top.terms.length ) { stack.pop(); continue; }
+
+            const thisHoistedEntry = top.terms[ top.i ]; 
             const thisHash = thisHoistedEntry.hoisted.hash;
 
-            const idxInSet = hashesSet.findIndex( h => equalIrHash( h, thisHash ) );
+            const idxInSet = idxOfHash.get( thisHash ) ?? -1;
 
-            // if( !hashesSet.includes( compiled ) )
-            // "includes" uses standard equality (===)
             if( idxInSet < 0 ) // not present
             {
                 // add dependencies first
-                addToSet( ..._terms[ i ].hoisted.dependencies );
-
-                hashesSet.push( thisHash );
-                set.push( thisHoistedEntry );
+                top.adding = thisHoistedEntry;
+                top.addingHash = thisHash;
+                stack.push({ terms: thisHoistedEntry.hoisted.dependencies, i: 0 });
             }
             else
             {
@@ -262,64 +287,63 @@ export function getSortedHoistedSet( hoistedTerms: HoistedSetEntry[] ): HoistedS
                     thisHoistedEntry.hoisted.meta.forceHoist;
                 // the bound value stands for both (the references keep their own ranges)
                 mergeRanges( entry.hoisted.hoisted, thisHoistedEntry.hoisted.hoisted );
+                top.i++;
             }
         }
     }
 
-    addToSet( ...hoistedTerms );
+    addToSet( hoistedTerms );
 
     return set;
 }
-
 export function getHoistedTerms( irTerm: IRTerm ): HoistedSetEntry[]
 {
     const hoisteds: HoistedSetEntry[] = [];
 
-    function searchIn( term: IRTerm ): void
+    // a term before the terms it holds, in order (the hoisted terms in that order), with a
+    // stack of its own: the recursion this replaces went one call deeper per term
+    // (PEBBLE_BUGS 95)
+    const stack: IRTerm[] = [ irTerm ];
+    while( stack.length > 0 )
     {
+        const term = stack.pop()!;
+
         if( term instanceof IRHoisted )
         {
             // only push direct hoisteds
             // dependencies are counted calling `getSortedHoistedSet`
             hoisteds.push({ hoisted: term, nReferences: 1 });
-            return;
+            continue;
         }
 
         if( term instanceof IRApp )
         {
-            searchIn( term.fn );
-            searchIn( term.arg );
-            return;
+            stack.push( term.arg, term.fn );
+            continue;
         }
 
         if( term instanceof IRConstr )
         {
-            for( let i = 0; i < term.fields.length; i++ )
-            {
-                searchIn( term.fields[i] );
-            }
-            return;
+            for( let i = term.fields.length - 1; i >= 0; i-- ) stack.push( term.fields[i] );
+            continue;
         }
         if( term instanceof IRCase )
         {
-            searchIn( term.constrTerm );
-            for( let i = 0; i < term.continuations.length; i++ )
-            {
-                searchIn( term.continuations[i] );
-            }
-            return;
+            for( let i = term.continuations.length - 1; i >= 0; i-- ) stack.push( term.continuations[i] );
+            stack.push( term.constrTerm );
+            continue;
         }
 
         if( term instanceof IRFunc )
         {
-            searchIn( term.body );
-            return;
+            stack.push( term.body );
+            continue;
         }
         
         if( term instanceof IRRecursive )
         {
-            searchIn( term.body );
-            return;
+            stack.push( term.body );
+            continue;
         }
 
         if( term instanceof IRLetted )
@@ -328,20 +352,20 @@ export function getHoistedTerms( irTerm: IRTerm ): HoistedSetEntry[]
             // term.dependencies.forEach( searchIn )
             // dependecies are still in the body anyway (hoisted are closed)
 
-            searchIn( term.value );
-            return;
+            stack.push( term.value );
+            continue;
         }
 
         if( term instanceof IRForced )
         {
-            searchIn( term.forced );
-            return;
+            stack.push( term.forced );
+            continue;
         }
 
         if( term instanceof IRDelayed )
         {
-            searchIn( term.delayed );
-            return;
+            stack.push( term.delayed );
+            continue;
         }
 
         // if( term instanceof IRNative ) return;
@@ -349,8 +373,6 @@ export function getHoistedTerms( irTerm: IRTerm ): HoistedSetEntry[]
         // if( term instanceof IRConst ) return;
         // if( term instanceof IRError ) return;
     }
-
-    searchIn( irTerm );
 
     return hoisteds;
 }

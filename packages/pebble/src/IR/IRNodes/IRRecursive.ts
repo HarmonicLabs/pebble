@@ -1,3 +1,4 @@
+import { cloneIR, hashDescendants } from "../utils/iterativeTree";
 import { inheritRange } from "../sourceMap/irRanges";
 import { UPLCTerm } from "@harmoniclabs/uplc";
 import { BasePlutsError } from "../../utils/BasePlutsError";
@@ -61,6 +62,7 @@ export class IRRecursive
     get hash(): IRHash
     {
         if( isIRHash( this._hash ) ) return this._hash;
+        hashDescendants( this );
 
         this._hash = hashIrData(
             concatUint8Arr(
@@ -121,9 +123,15 @@ export class IRRecursive
 
     clone(): IRRecursive
     {
+        // copies its terms without going down them by recursion (see `cloneIR`)
+        return cloneIR( this );
+    }
+    /** a copy of this node holding `children` (copies of its own, in the order of `children()`) */
+    cloneWith( children: IRTerm[] ): IRRecursive
+    {
         const cloned = new IRRecursive(
             this.name,
-            this._body.clone(),
+            children[0],
             this._hash
         );
         Object.assign( cloned.meta, this.meta );

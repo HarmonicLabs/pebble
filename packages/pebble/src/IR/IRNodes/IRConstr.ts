@@ -1,3 +1,4 @@
+import { cloneIR, hashDescendants } from "../utils/iterativeTree";
 import { Cloneable } from "../../utils/Cloneable";
 import { ToJson } from "../../utils/ToJson";
 import { forceBigUInt } from "../../utils/ints";
@@ -68,6 +69,10 @@ export class IRConstr
         this._hash = isIRHash( _unsafeHash ) ? _unsafeHash : undefined;
     }
 
+    /** what `ToUplcCtx.convert` converts first: the fields, in order */
+    uplcChildren( ctx: ToUplcCtx ): [ IRTerm, ToUplcCtx ][] { return Array.from( this.fields, f => [ f, ctx ] as [ IRTerm, ToUplcCtx ] ); }
+    /** this node's UPLC term from the conversions of its fields */
+    uplcBuild( converted: UPLCTerm[] ): UPLCTerm { return new Constr( this.index, converted ); }
     toUPLC(ctx: ToUplcCtx): UPLCTerm {
         if( this.fields.length <= 0 ) {
             return new Constr( this.index, [] );
@@ -82,6 +87,7 @@ export class IRConstr
     get hash(): IRHash
     {
         if( isIRHash( this._hash ) ) return this._hash;
+        hashDescendants( this );
 
         this._hash = hashIrData(
             concatUint8Arr(
@@ -119,9 +125,15 @@ export class IRConstr
     
     clone(): IRConstr
     {
+        // copies its terms without going down them by recursion (see `cloneIR`)
+        return cloneIR( this );
+    }
+    /** a copy of this node holding `children` (copies of its own, in the order of `children()`) */
+    cloneWith( children: IRTerm[] ): IRConstr
+    {
         return new IRConstr(
             this.index,
-            mapArrayLike( this.fields, f => f.clone() ),
+            children,
             { ...this.meta },
             this._hash
         );

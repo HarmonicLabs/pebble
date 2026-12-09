@@ -4,6 +4,19 @@ import { Compiler } from "../Compiler";
 import { fromUtf8 } from "@harmoniclabs/uint8array-utils";
 import { Application, parseUPLC, UPLCConst, UPLCTerm } from "@harmoniclabs/uplc";
 import { CEKConst, Machine } from "@harmoniclabs/buildooor";
+import { IRApp } from "../../IR/IRNodes/IRApp";
+import { IRConst } from "../../IR/IRNodes/IRConst";
+import { IRNative } from "../../IR/IRNodes/IRNative";
+import { IRTerm } from "../../IR/IRTerm";
+import { ToUplcCtx } from "../../IR/toUPLC/ctx/ToUplcCtx";
+import { sanifyTree } from "../../IR/toUPLC/subRoutines/sanifyTree";
+import { iterTree } from "../../IR/toUPLC/_internal/iterTree";
+import { removeUnusedVarsAndReturnRoot } from "../../IR/toUPLC/subRoutines/removeUnusedVarsAndReturnRoot/removeUnusedVarsAndReturnRoot";
+import { eliminateDataRoundTripsAndReturnRoot } from "../../IR/toUPLC/subRoutines/eliminateDataRoundTripsAndReturnRoot";
+import { AstCompiler } from "../AstCompiler/AstCompiler";
+import { IRHoisted, getHoistedTerms, getSortedHoistedSet } from "../../IR/IRNodes/IRHoisted";
+import { expressify } from "../TirCompiler/expressify/expressify";
+import { TirFuncExpr } from "../tir/expressions/TirFuncExpr";
 
 // Regression tests for bugs of the published 0.6.2 in nested loops that reassign the
 // variables they carry, lambdas that shadow a variable of the enclosing function, and
@@ -341,3 +354,134 @@ export function main( k: int ): int {
         expect( diags.some( d => d.includes( "from" ) ) ).toBe( true );
     });
 });
+
+// BUG 95 — straight-line code whose values form a chain a thousand deep (each read once,
+// by the next) did not compile: "Maximum call stack size exceeded". Nothing is reused; the
+// expression is deep. Every walk on the way went down a term by calling itself once per
+// term: expressify's copy of a value per use, the conversion of a value to IR, the hash and
+// the copy of an IR term, and most backend passes. They keep their own stacks now.
+
+/** `const a0 = a + b; const a1 = a0 * 5 % 1000003; …` up to `a${n}`, returned */
+function lineChain( n: number ): string {
+    const lines = [ "export function main( a: int, b: int ): int {", "    const a0 = a + b;" ];
+    for( let i = 1; i <= n; i++ ) lines.push( `    const a${i} = a${i - 1} * 5 % 1000003;` );
+    lines.push( `    return a${n};`, "}" );
+    return lines.join( "\n" );
+}
+function lineChainValue( n: number ): bigint {
+    let x = 3n;
+    for( let i = 1; i <= n; i++ ) x = x * 5n % 1000003n;
+    return x;
+}
+
+/** an IR application `depth` deep along its arguments: `((… + 1) + 2) + …` */
+function deepSum( depth: number ): IRTerm {
+    let t: IRTerm = IRConst.int( 0 );
+    for( let i = 1; i <= depth; i++ ) t = new IRApp( new IRApp( IRNative.addInteger, t ), IRConst.int( i ) );
+    return t;
+}
+
+describe("BUG 95: a term thousands of terms deep", () => {
+
+    test("a chain of 1,000 `const`s each read by the next compiles, and evaluates right", async () => {
+        const uplc = await compileFn( lineChain( 1000 ) );
+        expect( evalInt( uplc, 3n, 0n ) ).toBe( lineChainValue( 1000 ) );
+    }, 600_000 );
+
+    // the walks themselves, on an IR term 40,000 applications deep
+    test("the hash and the copy of a deep IR term", () => {
+        const t = deepSum( 20_000 );
+        const copy = t.clone();
+        expect( copy.hash ).toBe( t.hash );
+        expect( copy ).not.toBe( t );
+    });
+
+    test("the walks of the backend over a deep IR term", () => {
+        let t = deepSum( 20_000 );
+        sanifyTree( t );
+        let visited = 0;
+        iterTree( t, () => { visited++; } );
+        // two applications, a builtin and a constant per level, and the constant at the bottom
+        expect( visited ).toBe( 4 * 20_000 + 1 );
+        t = eliminateDataRoundTripsAndReturnRoot( t );
+        t = removeUnusedVarsAndReturnRoot( t );
+        expect( t.hash ).toBe( deepSum( 20_000 ).hash );
+    });
+
+    test("the hoisted terms of a deep IR term, found and sorted", () => {
+        // a closed term every 10 levels, the same each time
+        let t: IRTerm = IRConst.int( 0 );
+        for( let i = 1; i <= 20_000; i++ )
+        {
+            t = new IRApp( new IRApp( IRNative.addInteger, t ), IRConst.int( i ) );
+            if( i % 10 === 0 ) t = new IRApp( new IRHoisted( IRNative.addInteger ), t );
+        }
+        const found = getHoistedTerms( t );
+        expect( found.length ).toBe( 2_000 );
+        const sorted = getSortedHoistedSet( found );
+        expect( sorted.length ).toBe( 1 );
+        expect( sorted[0].nReferences ).toBe( 2_000 );
+    });
+
+    test("the conversion of a deep IR term to UPLC", () => {
+        const uplc = ToUplcCtx.root().convert( deepSum( 20_000 ) );
+        // the outermost application adds the last integer
+        expect( ( ( uplc as Application ).arg as UPLCConst ).value ).toBe( 20_000n );
+    });
+});
+
+// BUG 90 — compile time exponential in a chain of `const`s each read by the next two
+// (v_i = f( v_{i-1}, v_{i-2} )): every read of a value was a copy of it, made with the copies
+// of the values it reads. In expressify that was the copy each use took (`cloneAtUse`):
+// fixed, the uses share the value (with PEBBLE_BUGS 95). The IR the backend is given still
+// has a copy of a value at each read, as its letted handling needs: OPEN, see PEBBLE_BUGS.md.
+
+/** `const v0 = a; const v1 = b; const v2 = ( v1 * v0 + 2 ) % P; …` up to `v${n}`, returned */
+function fibChain( n: number ): string {
+    const lines = [ "const P = 0x800000000000011000000000000000000000000000000000000000000000001;",
+        "export function main( a: int, b: int ): int {", "    const v0 = a;", "    const v1 = b;" ];
+    for( let i = 2; i <= n; i++ ) lines.push( `    const v${i} = ( v${i - 1} * v${i - 2} + ${i} ) % P;` );
+    lines.push( `    return v${n};`, "}" );
+    return lines.join( "\n" );
+}
+
+/** the TIR expressions a term holds, each counted once (a value shared by its uses is one) */
+function countTirObjects( root: unknown ): number {
+    const seen = new Set<object>();
+    const stack: unknown[] = [ root ];
+    while( stack.length > 0 ) {
+        const t = stack.pop();
+        if( t === null || typeof t !== "object" || seen.has( t as object ) ) continue;
+        seen.add( t as object );
+        if( Array.isArray( t ) ) { stack.push( ...t ); continue; }
+        for( const k of Object.keys( t as object ) ) {
+            if( k === "type" || k === "range" || k === "returnType" || k === "_creationStack" || k === "resolvedValue" ) continue;
+            stack.push( ( t as any )[ k ] );
+        }
+    }
+    return seen.size;
+}
+
+describe("BUG 90: a chain of values each read by the next two", () => {
+
+    test("expressify holds each value once: no copy per read", async () => {
+        const n = 20;
+        const sources = new Map<string, Uint8Array>([["test.pebble", fromUtf8( fibChain( n ) )]]);
+        const io = createMemoryCompilerIoApi({ sources, useConsoleAsOutput: false });
+        const program = await new AstCompiler( { ...testOptions, root: "/", entry: "test.pebble", compilerVersion: COMPILER_VERSION } as any, io, [] )
+            .export( "main", "test.pebble" );
+        const main = program.getMainOrThrow() as TirFuncExpr;
+        expressify( main, undefined, program );
+        // a few objects per value read; 0.6.2 made fib( 20 ) ≈ 6,765 copies of the first ones
+        expect( countTirObjects( main.body ) ).toBeLessThan( 60 * n );
+    });
+
+    test("control: a short chain evaluates right", async () => {
+        const uplc = await compileFn( fibChain( 12 ) );
+        const P = 0x800000000000011000000000000000000000000000000000000000000000001n;
+        let v0 = 3n, v1 = 5n;
+        for( let i = 2; i <= 12; i++ ) { const v2 = ( v1 * v0 + BigInt( i ) ) % P; v0 = v1; v1 = v2; }
+        expect( evalInt( uplc, 3n, 5n ) ).toBe( v1 );
+    });
+});
+
