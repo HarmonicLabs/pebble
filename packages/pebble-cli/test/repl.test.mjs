@@ -5,8 +5,9 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, posix, relative, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
+import { replBufferPath } from "../dist/repl/pebbleRepl.js";
 
 const here = dirname( fileURLToPath( import.meta.url ) );
 const cli = join( here, "..", "dist", "index.js" );
@@ -112,6 +113,20 @@ test( "--config names the project", () => {
         assert.equal( code, 0 );
     }
     finally { rmSync( elsewhere, { recursive: true, force: true } ); }
+});
+
+// each system's rules on every system: the path module is a parameter
+test( "the session's file: in the working directory when that is in the project, at its root otherwise", () => {
+    assert.equal( replBufferPath( "/p", "/p", posix ), "/__repl__.pebble" );
+    assert.equal( replBufferPath( "/p", "/p/src/lib", posix ), "/src/lib/__repl__.pebble" );
+    assert.equal( replBufferPath( "/p", "/tmp/elsewhere", posix ), "/__repl__.pebble" );
+
+    assert.equal( replBufferPath( "D:\\p", "D:\\p", win32 ), "/__repl__.pebble" );
+    assert.equal( replBufferPath( "D:\\p", "D:\\p\\src\\lib", win32 ), "/src/lib/__repl__.pebble" );
+    assert.equal( replBufferPath( "D:\\p", "D:\\elsewhere", win32 ), "/__repl__.pebble" );
+    // on another drive (`--config` from a temporary directory): it was taken for a
+    // directory of the project, and the imports were looked for under `/C:/Users/...`
+    assert.equal( replBufferPath( "D:\\p", "C:\\Users\\me\\AppData\\Local\\Temp", win32 ), "/__repl__.pebble" );
 });
 
 /** every file under `dir`, with its size and modification time */

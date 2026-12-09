@@ -2,6 +2,48 @@
 
 All notable changes to the **pebble compiler** (`@harmoniclabs/pebble`) are documented in this file.
 
+## v0.6.3
+
+Windows: `pebble compile` and `pebble export` work, and so does a project of several files
+under `pebble test`. Nothing changes on Linux and macOS, and a program compiles to the same
+bytes as with 0.6.2 on every system.
+
+### Fixes
+
+- **A project under a Windows path compiles.** On Windows `pebble compile` and
+  `pebble export` stopped, whatever the project, with
+  `entry file does not exist: C:\project//C:\project/src/index.pebble`. The compiler builds
+  its paths with `/`: a root written with `\` (what Node.js gives on Windows) was one
+  segment, the entry resolved against it did not start with it, and the root was put in
+  front once more. A file given by its Windows path (the entries of `pebble test`) kept
+  its `\`, so its imports resolved from `/`: a test file importing another file did not
+  find it.
+
+  A path that starts at a drive is now read with either separator, and the paths made
+  from it are written with its own: an import of `C:\project\src\index.pebble` is
+  `C:\project\src\lib.pebble`, the spelling Node.js gives, so a tool finds its files under
+  the names it knows them by. Nothing resolves above the drive. Diagnostics name a file
+  that way too; source maps name their sources from the project's root, as on every
+  system (`src/index.pebble`). The fix is in the compiler, so it holds for any tool that
+  gives the `Compiler` a Windows `root` or `entry`: an editor checking a file that has
+  imports, for one.
+- **`pebble repl --config` from a directory on another drive** (pebble-cli). The session
+  resolves relative imports from the working directory when that is in the project. From
+  another drive `path.relative` gives the working directory whole: it was taken for a
+  directory of the project, and `import { f } from "./src/f.pebble";` was looked for under
+  `/C:/Users/...`. The session now sits at the project's root, as from any other directory
+  outside the project.
+
+### Tests and CI
+
+- The path functions on Windows paths, and a project of four files exported, tested and
+  checked from memory under `C:\project`, each file under the one name Node.js gives it:
+  same bytes, source map and failure locations as under `/project`. They run on every
+  system.
+- CI on Windows runs all the CLI's tests again (four failed since they were added in
+  0.6.0, on the two bugs above), and for the first time the source map demo and the golden
+  tests of the examples, which come after them.
+
 ## v0.6.2
 
 `match` and `case` on an integer, `fail` as an arm of an expression, and one statement with

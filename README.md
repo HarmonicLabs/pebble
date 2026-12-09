@@ -42,15 +42,16 @@ What you get out of the box:
   Pebble source failed (in `pebble test` and in buildooor), and
   `pebble debug` shows a test or a failed transaction statement by
   statement with the variables' values (`--json` for tools and AI
-  agents); the VS Code extension steps through it forwards and backwards;
+  agents);
 - **traces that cost nothing on chain**: `removeTraces` compiles the script
   as if its traces were not there, and the source map keeps them, so tests,
   the debugger and buildooor still print them;
-- **competitive output**: Pebble holds the lowest CPU numbers in the
-  [UPLC-CAPE](https://github.com/IntersectMBO/UPLC-CAPE)
-  `two_party_escrow` real-world benchmark and the `factorial` open
-  benchmark (where it leads memory too) — see
-  [BENCHMARKS.md](./BENCHMARKS.md) and the
+- **competitive output**: in
+  [UPLC-CAPE](https://github.com/IntersectMBO/UPLC-CAPE) Pebble has the
+  lowest CPU and memory of the two fixed-algorithm benchmarks
+  (`factorial_naive_recursion` and `fibonacci_naive_recursion`, where every
+  compiler implements the same algorithm), and the second lowest of the
+  `factorial` open benchmark — see [BENCHMARKS.md](./BENCHMARKS.md) and the
   [live report](https://intersectmbo.github.io/UPLC-CAPE/).
 
 ## Benchmarks
@@ -86,20 +87,20 @@ pebble repl
 ```
 
 ```text
-Pebble REPL 0.6.0, project .../pebble/examples/uplc-cape
+Pebble REPL 0.6.2, project .../pebble/examples/uplc-cape
 Type :help for help.
 pebble> import { factorial } from "./src/factorial.pebble";
 pebble> factorial(5)
 120
-cpu: 2766005 | mem: 11221
+cpu: 2667929 | mem: 10621
 pebble> import { fibonacci } from "./src/fibonacci.pebble";
 pebble> fibonacci(10)
 55
-cpu: 6289504 | mem: 25047
+cpu: 6193504 | mem: 24447
 pebble> const n = factorial(4);
 pebble> fibonacci(n)
 46368
-cpu: 16831474 | mem: 64745
+cpu: 16616877 | mem: 63433
 pebble> :quit
 ```
 
