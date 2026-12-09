@@ -42,6 +42,72 @@ function evalInt( uplc: UPLCTerm, ...args: bigint[] ): bigint {
     return r.value as bigint;
 }
 
+// BUG 91 — `for( ; i < n; )`: a `for` statement may leave out any of its three
+// parts. The AST compiler took a missing initializer, or a missing condition, for a
+// failure, returned nothing, and said nothing: the function holding the loop was
+// left out of the program, and the first call of it failed in the backend with
+// "variable '§h_0' not found in the context".
+
+describe("BUG 91: a `for` statement without an initializer or a condition", () => {
+
+    test("no initializer: `for( ; i < 4; )`", async () => {
+        const uplc = await compileFn( `
+function h( x: int ): int {
+    let i = 0;
+    for( ; i < 4; ) {
+        i = i + 1;
+    }
+    return i + x;
+}
+export function main( x: int ): int { return h( x ); }` );
+        expect( evalInt( uplc, 1n ) ).toBe( 5n );
+    });
+
+    test("no initializer, an update: `for( ; i < 3; i = i + 1 )`", async () => {
+        const uplc = await compileFn( `
+export function main( x: int ): int {
+    let i = 0;
+    let s = 0;
+    for( ; i < 3; i = i + 1 ) { s = s + x; }
+    return s * 10 + i;
+}` );
+        expect( evalInt( uplc, 2n ) ).toBe( 63n );
+    });
+
+    test("no part at all: `for( ;; )`, ended by a `break`", async () => {
+        const uplc = await compileFn( `
+export function main( n: int ): int {
+    let i = 0;
+    for( ;; ) {
+        i = i + 1;
+        if( i == n ) break;
+    }
+    return i;
+}` );
+        expect( evalInt( uplc, 4n ) ).toBe( 4n );
+    });
+
+    test("no condition, ended by a `return`", async () => {
+        const uplc = await compileFn( `
+export function main( n: int ): int {
+    for( let i = 1; ; i = i * 2 ) {
+        if( i > n ) return i;
+    }
+}` );
+        expect( evalInt( uplc, 20n ) ).toBe( 32n );
+    });
+
+    test("control: the same loop with its initializer", async () => {
+        const uplc = await compileFn( `
+export function main( x: int ): int {
+    let s = 0;
+    for( let i = 0; i < 3; i = i + 1 ) { s = s + x; }
+    return s;
+}` );
+        expect( evalInt( uplc, 2n ) ).toBe( 6n );
+    });
+});
+
 // BUG 92 — WRONG CODE. The value a variable holds when a loop starts was recomputed
 // from the LATEST values of the variables it was computed from. Expressify resolves
 // every variable read to the value it holds there; the start of a loop resolved the
@@ -226,5 +292,52 @@ function viaMatch( value: int, o: Optional<int> ): int {
 }
 export function main( v: int ): int { return viaMatch( v, Some{ value: 10 } ); }` );
         expect( evalInt( uplc, 1n ) ).toBe( 12n );
+    });
+});
+
+// BUG 94 — `from = from + x;` did not parse. `from` (and `as`, `is`, `readonly`, the
+// words of a contract) are keywords in some places and can name a variable: one could
+// be declared, read and passed, but the parser read the word at the start of a
+// statement as the keyword, which starts no statement ("Statement expected.").
+
+describe("BUG 94: an assignment to a variable named by a word that is a keyword elsewhere", () => {
+
+    test("`from = from + x;`", async () => {
+        const uplc = await compileFn( `
+export function main( k: int ): int {
+    let from = k;
+    for( const x of [ 1, 2, 3 ] ) {
+        from = from + x;
+    }
+    return from;
+}` );
+        expect( evalInt( uplc, 0n ) ).toBe( 6n );
+    });
+
+    test("`state`, `as`, `mint`, `readonly`: `=`, `+=`, `++`", async () => {
+        const uplc = await compileFn( `
+export function main( k: int ): int {
+    let state = k;
+    state = state + 1;
+    let as = 2;
+    as += 3;
+    let mint = 10;
+    mint++;
+    let readonly = 7;
+    readonly = readonly * 2;
+    return state * 1000000 + as * 10000 + mint * 100 + readonly;
+}` );
+        expect( evalInt( uplc, 1n ) ).toBe( 2051114n );
+    });
+
+    test("an undeclared one is reported as undeclared, not as a statement that is not one", async () => {
+        const diags = await diagnosticsOf( `
+export function main( k: int ): int {
+    from = k;
+    return k;
+}` );
+        expect( diags.some( d => d.includes( "Statement expected" ) ) ).toBe( false );
+        expect( diags.filter( d => d.startsWith( "ERROR" ) ).length ).toBeGreaterThan( 0 );
+        expect( diags.some( d => d.includes( "from" ) ) ).toBe( true );
     });
 });

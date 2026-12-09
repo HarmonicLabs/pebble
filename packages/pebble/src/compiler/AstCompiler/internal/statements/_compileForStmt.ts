@@ -20,7 +20,13 @@ export function _compileForStmt(
     const loopScope = ctx.newLoopChildScope();
     loopScope.scope.range = stmt.range;
 
-    const _tirInit = stmt.init ? _compileVarStmt( loopScope, stmt.init ) : undefined;
+    // the three parts of `for( init; condition; update )` may each be left out
+    // (`for( ; i < n; )`, `for( ;; )`): a missing part is no part, not a failure.
+    // A missing initializer or condition used to return `undefined` with no
+    // diagnostic, which dropped the whole function from the program: the first
+    // call of it failed in the backend with "variable '§f_0' not found in the
+    // context" (PEBBLE_BUGS 91).
+    const _tirInit = stmt.init ? _compileVarStmt( loopScope, stmt.init ) : [];
     if( !_tirInit ) return undefined;
     const nonSimpleDecl = _tirInit.filter( s => !(s instanceof TirSimpleVarDecl) );
     if( nonSimpleDecl.length > 0 )
@@ -37,8 +43,9 @@ export function _compileForStmt(
 
     const tirInit: TirSimpleVarDecl[] = _tirInit as TirSimpleVarDecl[];
 
+    // no condition: the loop goes on until a `break` or a `return` ends it
     const tirCond = stmt.condition ? _compileExpr( loopScope, stmt.condition, bool_t ) : undefined;
-    if( !tirCond ) return undefined;
+    if( stmt.condition && !tirCond ) return undefined;
 
     const tirUpdates = _compileForUpdateStmts( loopScope, stmt.updates );
     if( !tirUpdates ) return undefined;

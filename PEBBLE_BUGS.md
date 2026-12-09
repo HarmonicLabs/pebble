@@ -2759,6 +2759,27 @@ reassign the variables they carry, and lambdas whose parameters or variables are
 variables of the enclosing function. Six defects; two of them made the compiler emit wrong
 code (92, 93). Each has a minimal program in `compiler.loopAndDeepTermBugs.0_6_2.test.ts`.
 
+### BUG 91 — MEDIUM: a `for` statement without an initializer, or without a condition — FIXED (2026-12-09)
+
+> **FIXED.** The three parts of `for( init; condition; update )` may each be left
+> out, and the parser takes them so. `_compileForStmt` took a missing initializer
+> (`stmt.init` undefined) for a failed one, and so a missing condition: it returned
+> `undefined`, which says "this statement did not compile", and reported nothing.
+> The function holding the loop was then left out of the program without a
+> diagnostic, and the first call of it failed in the backend:
+> `variable '§h_0' not found in the context` (the function's own name). An exported
+> function holding such a loop was itself the one left out: `ERROR 101: Contract is
+> missing`. A missing initializer is no initializer now (an empty list), and a
+> missing condition no condition: the loop goes on until a `break` or a `return`
+> ends it, which the rest of the compiler already handled (`expressifyForStmt`
+> tests `stmt.condition`).
+
+```pebble
+let i = 0;
+for( ; i < 4; ) { i = i + 1; }   // the function holding it vanished
+for( ;; ) { if( done ) break; }  // the same
+```
+
 ### BUG 92 — CRITICAL (wrong code): a loop started from values recomputed from the latest values of what they read — FIXED (2026-12-09)
 
 > **FIXED.** Expressify turns every variable into a constant per assignment (SSA):
@@ -2859,4 +2880,21 @@ while( !rest.isEmpty() ) {
 
 const y = x + 1;
 const f = ( x: int ): int => x + y;                  // f( 10 ) was 10 + 11
+```
+
+### BUG 94 — LOW: an assignment to a variable named `from` did not parse — FIXED (2026-12-09)
+
+> **FIXED.** `from`, `as`, `is`, `readonly` and the words of a contract (`state`,
+> `param`, `spend`, `mint`, …) are keywords in some places and can name a variable
+> anywhere else (`tokenIsAlsoIdentifier`): such a variable could be declared, read
+> and passed. `parseStatement` reads the first token with the default identifier
+> handling, which returns the keyword; no case of the switch takes it, and
+> `from = from + x;` was `ERROR 1368: "Statement expected."`, reported at the end of
+> the line before. A statement starting with one of those words is read again as
+> the identifier it is and parsed as an assignment, as one starting with an
+> identifier is (`=`, `+=`, `++`, and the diagnostics for a call or a field).
+
+```pebble
+let from = 0;
+for( const x of xs ) { from = from + x; }   // Statement expected.
 ```
