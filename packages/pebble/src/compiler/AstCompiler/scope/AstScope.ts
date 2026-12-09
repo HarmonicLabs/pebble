@@ -308,20 +308,29 @@ export class AstScope
 
     /**
      * `true` iff a declaration of `name` in this scope shadows a variable (or parameter) of
-     * the same function, declared in an enclosing block. The two need different TIR names:
-     * a block is compiled inline in the enclosing body, where they would be one variable.
+     * a function: of the same function, declared in an enclosing block, or of a function
+     * this one is declared in. The two need different TIR names:
+     * - a block is compiled inline in the enclosing body, where they would be one variable;
+     * - a nested function (a lambda, the function a loop becomes) is handed the values of
+     *   the enclosing one by their expressions: a `const` read inside it is the expression
+     *   it was declared with, and that names the variables it read. Where one of those names
+     *   is also a parameter, or a variable, of the nested function, the expression read
+     *   that one instead: `const y = x + 1; const f = ( x: int ) => x + y;` made `f( 10 )`
+     *   `10 + 11` (PEBBLE_BUGS 93).
      *
-     * `false` outside functions, and for variables of enclosing functions (closures get
-     * their own context).
+     * `false` outside functions: what is declared at the top level is closed, and reaches a
+     * function as a value, never as the name of a variable.
      */
     shadowsFunctionLocal( name: string ): boolean
     {
-        if( this.isFunctionBoundary ) return false;
         let found = false;
+        // the declaration's own scope is not searched: a second declaration there is a
+        // duplicate, refused as one
         for( let scope = this.parent; scope !== undefined; scope = scope.parent )
         {
             if( !found && scope.variables.has( name ) ) found = true;
-            if( scope.isFunctionBoundary ) return found;
+            // a variable found in a function's scope, or in a block of one
+            if( found && scope.isFunctionBoundary ) return true;
         }
         return false;
     }

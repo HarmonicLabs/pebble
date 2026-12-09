@@ -260,12 +260,13 @@ export function expressifyVars(
         return expr;
     }
 
-    if( expr instanceof TirLettedExpr ) {
-        // A TirLettedExpr's body was already expressified in its defining scope;
-        // re-expressifying it in a later scope where mutable variables have been
-        // reassigned corrupts lexical binding and can introduce cycles into shared exprs.
-        return expr;
-    }
+    // A letted value is resolved ONCE, where it is introduced: every letted is made
+    // by this pass (`ExpressifyCtx.introduceLettedConstant`), from an expression this
+    // function has already resolved. Resolving it again reads every variable it names
+    // at the variable's LATEST value — `setNewVariableName` points every older name of
+    // a variable to its newest one — corrupting lexical binding and introducing cycles
+    // into shared exprs (PEBBLE_BUGS 92).
+    if( expr instanceof TirLettedExpr ) return expr;
 
     if( expr instanceof TirFromDataExpr ) {
         const modifiedExpr = expressifyVars( ctx, expr.dataExpr );

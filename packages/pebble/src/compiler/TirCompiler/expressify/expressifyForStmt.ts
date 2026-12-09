@@ -1,6 +1,6 @@
 import { Identifier } from "../../../ast/nodes/common/Identifier";
 import { SourceRange } from "../../../ast/Source/SourceRange";
-import { getUniqueInternalName } from "../../internalVar";
+import { getUniqueInternalName, isInternalName } from "../../internalVar";
 import { TirLitNamedObjExpr } from "../../tir/expressions/litteral/TirLitNamedObjExpr";
 import { TirCallExpr } from "../../tir/expressions/TirCallExpr";
 import { TirExpr } from "../../tir/expressions/TirExpr";
@@ -303,21 +303,33 @@ export function expressifyForStmt(
     // define loop function for recursion
     loopCompilationCtx.setFuncParam( loopFuncName, loopFuncType );
 
-    // define loop function parameters
-    for( const { name, type } of bodyStateType.constructors[0].fields ) {
-        loopCompilationCtx.setFuncParam( name, type );
+    // define loop function parameters: one per variable the loop carries, under a name
+    // of its own. The variable's name already stands for its value BEFORE the loop
+    // (a parameter of the enclosing function, of an enclosing loop's function), and the
+    // values made before the loop are read inside it by their expressions, which name
+    // it: a parameter of the same name took those reads over. In
+    // `const b = rest.head(); while( rest.head() == b ) { rest = rest.tail(); }`
+    // the loop compared `rest.head()` with itself (PEBBLE_BUGS 93). The state's fields
+    // keep the variables' names: they are what `ctx.getVariable` is asked for.
+    const stateFields = bodyStateType.constructors[0].fields;
+    const paramNames = stateFields.map( f => getUniqueInternalName( f.name ) );
+    for( let i = 0; i < stateFields.length; i++ ) {
+        loopCompilationCtx.setFuncParamFor( stateFields[i].name, paramNames[i], stateFields[i].type );
     }
 
     const loopFuncExpr = new TirFuncExpr(
         loopFuncName, // func name
         // func params
-        bodyStateType.constructors[0].fields.map( f => {
+        stateFields.map(( f, i ) => {
             const param = new TirSimpleVarDecl(
-                f.name,
+                paramNames[i],
                 f.type,
                 undefined, // no initial value
                 false, // is constant
-                stmt.range
+                stmt.range,
+                undefined, // no type annotation
+                // the variable's name, for whoever shows the parameter (as it was named)
+                isInternalName( f.name ) ? undefined : f.name
             );
             // debug information: the value the variable starts an iteration with
             debugLinkDecl( param, debugLoopBinding( stmt, f.name ) );
@@ -343,10 +355,17 @@ export function expressifyForStmt(
         true // is loop
     );
     debugLinkLoopFunction( loopFuncExpr, stmt );
+    // what the loop starts from: first the values the variables it reassigns hold
+    // here, already resolved (`getBranchStmtReturnType` read them from `ctx`), then
+    // the initializers of the `for` statement's own declarations (`getBodyStateType`
+    // appends them as written), resolved here, before the loop. Only those are
+    // source expressions: resolving the others again recomputed them from the
+    // variables' latest values (PEBBLE_BUGS 92).
+    const nResolved = returnType.constructors[0].fields.length;
     return new TirCallExpr(
         loopFuncExpr,
         // loop call init args
-        initState.values.map( v => expressifyVars( ctx, v.clone() ) ),
+        initState.values.map(( v, i ) => i < nResolved ? v.clone() : expressifyVars( ctx, v.clone() ) ),
         effectiveReturnType,
         stmt.range
     );

@@ -1,0 +1,230 @@
+import { testOptions, COMPILER_VERSION } from "../../IR/toUPLC/CompilerOptions";
+import { createMemoryCompilerIoApi } from "../io/CompilerIoApi";
+import { Compiler } from "../Compiler";
+import { fromUtf8 } from "@harmoniclabs/uint8array-utils";
+import { Application, parseUPLC, UPLCConst, UPLCTerm } from "@harmoniclabs/uplc";
+import { CEKConst, Machine } from "@harmoniclabs/buildooor";
+
+// Regression tests for bugs of the published 0.6.2 in nested loops that reassign the
+// variables they carry, lambdas that shadow a variable of the enclosing function, and
+// long chains of bindings (PEBBLE_BUGS 90 to 95). Each `describe` names its bug; a case
+// asserts the EVALUATED result.
+//
+// 92 and 93 made the compiler emit wrong code: each of their cases gives, on 0.6.2,
+// a wrong VALUE (written next to it), not a failure. The controls are programs
+// either compiler gets right.
+
+async function compileFn( src: string ): Promise<UPLCTerm> {
+    const sources = new Map<string, Uint8Array>([["test.pebble", fromUtf8(src)]]);
+    const ioApi = createMemoryCompilerIoApi({ sources, useConsoleAsOutput: false });
+    const c = new Compiler(ioApi, { ...testOptions, compilerVersion: COMPILER_VERSION });
+    await c.export({ functionName: "main", entry: "test.pebble", root: "/" });
+    const errors = c.diagnostics.map( d => d.toString() ).filter( d => d.startsWith("ERROR") );
+    if( errors.length )
+        throw new Error("compile failed: " + errors.join("\n"));
+    return parseUPLC( ioApi.outputs.get("out/out.flat")! ).body;
+}
+
+async function diagnosticsOf( src: string ): Promise<string[]> {
+    const sources = new Map<string, Uint8Array>([["test.pebble", fromUtf8(src)]]);
+    const ioApi = createMemoryCompilerIoApi({ sources, useConsoleAsOutput: false });
+    const c = new Compiler(ioApi, { ...testOptions, compilerVersion: COMPILER_VERSION });
+    await c.check({ entry: "test.pebble", root: "/" });
+    return c.diagnostics.map(d => d.toString());
+}
+
+/** `main` applied to integers, evaluated: the integer it returns */
+function evalInt( uplc: UPLCTerm, ...args: bigint[] ): bigint {
+    let term: UPLCTerm = uplc;
+    for( const a of args ) term = new Application( term, UPLCConst.int( a ) );
+    const r = Machine.eval( term ).result;
+    if( !( r instanceof CEKConst ) ) throw new Error( "eval failed: " + JSON.stringify( (r as any).msg ?? r ) );
+    return r.value as bigint;
+}
+
+// BUG 92 — WRONG CODE. The value a variable holds when a loop starts was recomputed
+// from the LATEST values of the variables it was computed from. Expressify resolves
+// every variable read to the value it holds there; the start of a loop resolved the
+// already-resolved values of the variables the loop carries once more, and a second
+// resolution reads each variable at its newest value. A variable read by the value
+// had to be held as a parameter where the value was taken (a parameter of the
+// function, a variable an enclosing loop carries, a variable a branch before
+// reassigned) and reassigned between there and the loop.
+
+describe("BUG 92: a loop starts from the values its variables hold, not from recomputed ones", () => {
+
+    test("a parameter reassigned after a value is read from it (0.6.2: 22)", async () => {
+        const uplc = await compileFn( `
+export function main( let w: int ): int {
+    let n = w * 10;
+    w = w + 1;
+    let d = 2;
+    while( d > 0 ) { n = n + 1; d = d - 1; }
+    return n;
+}` );
+        expect( evalInt( uplc, 1n ) ).toBe( 12n );
+    });
+
+    // the shape it was found in: the inner loop started from `ii.tail().head()`; the
+    // last element is a sentinel the loop does not take, so 0.6.2 reads a wrong one
+    // instead of failing on an empty list
+    test("an outer loop's list: its head read, the list advanced, the head doubled in an inner loop (0.6.2: 40000)", async () => {
+        const uplc = await compileFn( `
+function c( xs: List<int> ): int {
+    let ii = xs;
+    let acc = 0;
+    while( ii.length() > 1 ) {
+        let n = ii.head();
+        ii = ii.tail();
+        let d = 3;
+        while( d > 0 ) {
+            n = n * 2;
+            d = d - 1;
+        }
+        acc = acc * 1000 + n;
+    }
+    return acc;
+}
+export function main( k: int ): int { return c( [ 3, 5, k ] ); }` );
+        expect( evalInt( uplc, 0n ) ).toBe( 24040n );
+    });
+
+    test("the same through a const: `const n0 = ii.head(); ii = ii.tail(); let n = n0;` (0.6.2: 40000)", async () => {
+        const uplc = await compileFn( `
+function g( xs: List<int> ): int {
+    let ii = xs;
+    let acc = 0;
+    while( ii.length() > 1 ) {
+        const n0 = ii.head();
+        ii = ii.tail();
+        let n = n0;
+        let d = 3;
+        while( d > 0 ) {
+            n = n * 2;
+            d = d - 1;
+        }
+        acc = acc * 1000 + n;
+    }
+    return acc;
+}
+export function main( k: int ): int { return g( [ 3, 5, k ] ); }` );
+        expect( evalInt( uplc, 0n ) ).toBe( 24040n );
+    });
+
+    test("a variable an `if` reassigned before: after it, the variable is the branch's result (0.6.2: 72)", async () => {
+        const uplc = await compileFn( `
+export function main( let w: int, c: int ): int {
+    if( c > 0 ) { w = w + 1; }
+    let n = w * 10;
+    w = w + 5;
+    let d = 2;
+    while( d > 0 ) { n = n + 1; d = d - 1; }
+    return n;
+}` );
+        expect( evalInt( uplc, 1n, 1n ) ).toBe( 22n );
+    });
+
+    test("control: the variable reassigned after the loop", async () => {
+        const uplc = await compileFn( `
+export function main( let w: int ): int {
+    let n = w * 10;
+    let d = 2;
+    while( d > 0 ) { n = n + 1; d = d - 1; }
+    w = w + 1;
+    return n + w;
+}` );
+        expect( evalInt( uplc, 1n ) ).toBe( 14n );
+    });
+});
+
+// BUG 93 — WRONG CODE. A value computed before a function was read, inside it, with
+// that function's variables. Expressify hands a nested function — the function a
+// loop becomes, or a lambda — the values of the enclosing one as their expressions,
+// which name the variables they read; the names are looked up where the expression
+// is placed. A loop function's parameters were named as the variables they carry, so
+// a value read inside a loop and computed from a variable the loop reassigns read
+// the loop's current one; and a lambda's parameter, or a variable declared in a
+// lambda, named as a variable of the enclosing function, took over the reads of it.
+
+describe("BUG 93: a value computed before a loop or a lambda reads the variables it was computed from", () => {
+
+    // the shape it was found in: `rest.head() == b` compared the head with itself
+    test("the lengths of the runs of equal values: `const b = rest.head()` read in a loop that advances `rest` (0.6.2: 6)", async () => {
+        const uplc = await compileFn( `
+function runs( xs: List<int> ): int {
+    let rest = xs;
+    let n = 0;
+    while( !rest.isEmpty() ) {
+        const b = rest.head();
+        let k = 0;
+        while( !rest.isEmpty() && rest.head() == b ) {
+            rest = rest.tail();
+            k = k + 1;
+        }
+        n = n * 10 + k;
+    }
+    return n;
+}
+export function main( x: int ): int { return runs( [ x, x, 2, 3, 3, 3 ] ); }` );
+        expect( evalInt( uplc, 1n ) ).toBe( 213n );
+    });
+
+    test("a parameter reassigned in a loop, read inside it through a const taken before (0.6.2: 30)", async () => {
+        const uplc = await compileFn( `
+export function main( let i: int ): int {
+    const start = i * 10;
+    let s = 0;
+    while( i < 3 ) { s = s + start; i = i + 1; }
+    return s;
+}` );
+        expect( evalInt( uplc, 1n ) ).toBe( 20n );
+    });
+
+    test("a lambda whose parameter is named as a variable of the enclosing function (0.6.2: 21)", async () => {
+        const uplc = await compileFn( `
+export function main( x: int ): int {
+    const y = x + 1;
+    const f = ( x: int ): int => x + y;
+    return f( 10 );
+}` );
+        expect( evalInt( uplc, 1n ) ).toBe( 12n );
+    });
+
+    test("a `case` binding in a lambda, named as a variable of the enclosing function (0.6.2: 21)", async () => {
+        const uplc = await compileFn( `
+export function main( value: int ): int {
+    const y = value + 1;
+    const f = ( p: Optional<int> ): int => case p is Some{ value } => value + y else 0;
+    return f( Some{ value: 10 } );
+}` );
+        expect( evalInt( uplc, 1n ) ).toBe( 12n );
+    });
+
+    test("a variable of a lambda, named as one of the enclosing function, reassigned in a loop (0.6.2: 100)", async () => {
+        const uplc = await compileFn( `
+export function main( k: int ): int {
+    const y = k * 100;
+    const f = ( n: int ): int => {
+        let k = 0;
+        let s = 0;
+        while( k < n ) { s = s + y; k = k + 1; }
+        return s;
+    };
+    return f( 2 );
+}` );
+        expect( evalInt( uplc, 1n ) ).toBe( 200n );
+    });
+
+    test("control: a `match` binding named as a parameter of the same function", async () => {
+        const uplc = await compileFn( `
+function viaMatch( value: int, o: Optional<int> ): int {
+    const y = value + 1;
+    match o {
+        when Some{ value }: return value + y;
+        when None{}: return y;
+    }
+}
+export function main( v: int ): int { return viaMatch( v, Some{ value: 10 } ); }` );
+        expect( evalInt( uplc, 1n ) ).toBe( 12n );
+    });
+});
