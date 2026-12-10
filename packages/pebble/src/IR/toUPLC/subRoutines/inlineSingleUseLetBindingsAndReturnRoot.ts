@@ -23,15 +23,18 @@
 import { IRApp } from "../../IRNodes/IRApp";
 import { IRCase } from "../../IRNodes/IRCase";
 import { IRConst } from "../../IRNodes/IRConst";
+import { IRConstr } from "../../IRNodes/IRConstr";
 import { IRDelayed } from "../../IRNodes/IRDelayed";
 import { IRFunc } from "../../IRNodes/IRFunc";
 import { IRHoisted } from "../../IRNodes/IRHoisted";
 import { IRLetted } from "../../IRNodes/IRLetted";
 import { IRNative } from "../../IRNodes/IRNative";
+import { IRNativeTag } from "../../IRNodes/IRNative/IRNativeTag";
 import { IRRecursive } from "../../IRNodes/IRRecursive";
 import { IRTerm } from "../../IRTerm";
 import { IRVar } from "../../IRNodes/IRVar";
 import { _modifyChildFromTo } from "../_internal/_modifyChildFromTo";
+import { irMeta } from "../../sourceMap/irRanges";
 import { substituteInTracePoints } from "../../sourceMap/irTraces";
 
 export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
@@ -65,17 +68,19 @@ export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
                 // regardless of how many times `p` is used and
                 // regardless of whether the uses sit inside a recursive
                 // body — there's no work to multiply.
-                if( value instanceof IRVar )
+                if( value instanceof IRVar && !( irMeta( value ).tracePoints?.length ) )
                 {
                     // the binding goes: removed traces reading `p` read `value` (each case below)
                     substituteInTracePoints( fn.body, p, value );
                     const newBody = substituteAllVar( fn.body, p, value );
                     term = replaceWithBody( term, t, newBody );
                     didChange = true;
-                    break outer;
+                    stack.push( newBody );
+                    continue;
                 }
 
-                const stats = countVarUses( fn.body, p );
+                const pureVal = isEffectFree( value );
+                const stats = countVarUses( fn.body, p, pureVal );
 
                 if( stats.count === 0 )
                 {
@@ -83,7 +88,8 @@ export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
                     substituteInTracePoints( fn.body, p, value );
                     term = replaceWithBody( term, t, fn.body );
                     didChange = true;
-                    break outer;
+                    stack.push( fn.body );
+                    continue;
                 }
                 if( stats.count === 1 && !stats.trapped )
                 {
@@ -91,18 +97,9 @@ export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
                     substituteVar( fn.body, p, value );
                     term = replaceWithBody( term, t, fn.body );
                     didChange = true;
-                    break outer;
+                    stack.push( fn.body );
+                    continue;
                 }
-                // Trapped single use: the lone occurrence sits inside a
-                // nested closure (recursive body or non-case lambda).
-                // Inlining a COMPUTATION there would duplicate the
-                // per-iteration work, but a syntactic VALUE (closure /
-                // constant / var / delay) only pays its (essentially
-                // zero) construction cost — the same as a fresh lookup.
-                // Pebble also stores recursive helpers as open-recursion
-                // lambdas whose body references their own binding name;
-                // inlining such a lambda would orphan that self-ref, so
-                // also require that the value has no free `IRVar(p)`.
                 if(
                     stats.count === 1
                     && stats.trapped
@@ -113,9 +110,159 @@ export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
                     substituteVar( fn.body, p, value );
                     term = replaceWithBody( term, t, fn.body );
                     didChange = true;
-                    break outer;
+                    stack.push( fn.body );
+                    continue;
                 }
                 // count >= 2, or trapped-with-computational-value → leave alone
+            }
+            else if(
+                t instanceof IRApp
+                && t.fn instanceof IRFunc
+                && t.fn.params.length > 1
+            ) {
+                const fn = t.fn;
+                const p = fn.params[0];
+                const value = t.arg;
+                if( value instanceof IRVar && !( irMeta( value ).tracePoints?.length ) )
+                {
+                    if( !fn.params.includes( value.name ) )
+                    {
+                        substituteInTracePoints( fn.body, p, value );
+                        fn.body = substituteAllVar( fn.body, p, value );
+                        fn.body.parent = fn;
+                        fn.params.shift();
+                        fn.markHashAsInvalid();
+                        term = replaceWithBody( term, t, fn );
+                        didChange = true;
+                        stack.push( fn );
+                        continue;
+                    }
+                }
+                else
+                {
+                    const stats = countVarUses( fn.body, p, false );
+                    if(
+                        (
+                            ( stats.count === 0 && isEffectFree( value ) )
+                            || ( stats.count === 1 && isSyntacticValue( value ) )
+                        )
+                        && !containsAnyFreeVar( value, fn.params )
+                    ) {
+                        substituteInTracePoints( fn.body, p, value );
+                        if( stats.count === 1 ) substituteVar( fn.body, p, value );
+                        fn.params.shift();
+                        fn.markHashAsInvalid();
+                        term = replaceWithBody( term, t, fn );
+                        didChange = true;
+                        stack.push( fn );
+                        continue;
+                    }
+                }
+            }
+            else if(
+                t instanceof IRCase
+                && t.continuations.length === 1
+                && t.continuations[0] instanceof IRFunc
+                && t.constrTerm instanceof IRConstr
+                && Number( t.constrTerm.index ) === 0
+            ) {
+                const fn = t.continuations[0] as IRFunc;
+                const fields = t.constrTerm.fields;
+                const nApplied = Math.min( fn.params.length, fields.length );
+                const isUnderOuterLambda = fn.params.length > fields.length;
+
+                let reduced = false;
+                for( let i = 0; i < nApplied; i++ )
+                {
+                    const p = fn.params[i];
+                    const value = fields[i];
+
+                    let canReduce = false;
+                    let substAll = false;
+                    let substSingle = false;
+
+                    if( value instanceof IRVar && !( irMeta( value ).tracePoints?.length ) )
+                    {
+                        if( !fn.params.includes( value.name ) )
+                        {
+                            canReduce = true;
+                            substAll = true;
+                        }
+                    }
+                    else
+                    {
+                        const pureVal = isEffectFree( value );
+                        const stats = countVarUses( fn.body, p, pureVal && !isUnderOuterLambda );
+                        if(
+                            stats.count === 0
+                            && ( fields.length === 1 || pureVal )
+                            && !containsAnyFreeVar( value, fn.params )
+                        ) {
+                            canReduce = true;
+                        }
+                        else if(
+                            stats.count === 1
+                            && !stats.trapped
+                            && !isUnderOuterLambda
+                            && ( fields.length === 1 || pureVal )
+                            && !containsAnyFreeVar( value, fn.params )
+                        ) {
+                            canReduce = true;
+                            substSingle = true;
+                        }
+                        else if(
+                            stats.count === 1
+                            && ( stats.trapped || isUnderOuterLambda )
+                            && isSyntacticValue( value )
+                            && !containsAnyFreeVar( value, fn.params )
+                        ) {
+                            canReduce = true;
+                            substSingle = true;
+                        }
+                    }
+
+                    if( !canReduce ) continue;
+
+                    substituteInTracePoints( fn.body, p, value );
+                    if( substAll )
+                    {
+                        fn.body = substituteAllVar( fn.body, p, value );
+                        fn.body.parent = fn;
+                    }
+                    else if( substSingle )
+                    {
+                        substituteVar( fn.body, p, value );
+                    }
+
+                    fn.params.splice( i, 1 );
+                    fn.markHashAsInvalid();
+                    const remainingArgs = Array.from( fields ).filter( ( _, j ) => j !== i );
+
+                    let replacement: IRTerm;
+                    if( remainingArgs.length === 0 )
+                    {
+                        replacement = fn.params.length === 0 ? fn.body : fn;
+                    }
+                    else if( remainingArgs.length === 1 )
+                    {
+                        replacement = new IRApp( fn, remainingArgs[0] );
+                    }
+                    else if( remainingArgs.length === 2 && fn.params.length === 2 )
+                    {
+                        replacement = new IRApp( new IRApp( fn, remainingArgs[0] ), remainingArgs[1] );
+                    }
+                    else
+                    {
+                        replacement = new IRCase( new IRConstr( 0, remainingArgs ), [ fn ] );
+                    }
+
+                    term = replaceWithBody( term, t, replacement );
+                    didChange = true;
+                    stack.push( replacement );
+                    reduced = true;
+                    break;
+                }
+                if( reduced ) continue;
             }
 
             stack.push( ...t.children() );
@@ -136,6 +283,33 @@ function containsFreeVar( term: IRTerm, p: symbol ): boolean
         if( t instanceof IRVar && t.name === p ) return true;
         if( t instanceof IRFunc && t.params.includes( p ) ) continue;
         if( t instanceof IRRecursive && t.name === p ) continue;
+        stack.push( ...t.children() );
+    }
+    return false;
+}
+
+function containsAnyFreeVar( term: IRTerm, params: readonly symbol[] ): boolean
+{
+    if( params.length === 0 ) return false;
+    if( params.length === 1 ) return containsFreeVar( term, params[0] );
+    const set = new Set<symbol>( params );
+    const stack: IRTerm[] = [ term ];
+    while( stack.length > 0 )
+    {
+        const t = stack.pop()!;
+        if( t instanceof IRVar && set.has( t.name ) ) return true;
+        if( t instanceof IRFunc && t.params.some( p => set.has( p ) ) )
+        {
+            const sub = params.filter( p => !t.params.includes( p ) );
+            if( sub.some( p => containsFreeVar( t.body, p ) ) ) return true;
+            continue;
+        }
+        if( t instanceof IRRecursive && set.has( t.name ) )
+        {
+            const sub = params.filter( p => p !== t.name );
+            if( sub.some( p => containsFreeVar( t.body, p ) ) ) return true;
+            continue;
+        }
         stack.push( ...t.children() );
     }
     return false;
@@ -164,10 +338,83 @@ function containsFreeVar( term: IRTerm, p: symbol ): boolean
  * `IRHoisted`/`IRLetted` are transparent wrappers: we unwrap to check
  * the inner term.
  */
+const EFFECT_FREE_BUILTINS = new Map<IRNativeTag, number>([
+    [ IRNativeTag.addInteger, 2 ],
+    [ IRNativeTag.subtractInteger, 2 ],
+    [ IRNativeTag.multiplyInteger, 2 ],
+    [ IRNativeTag.equalsInteger, 2 ],
+    [ IRNativeTag.lessThanInteger, 2 ],
+    [ IRNativeTag.lessThanEqualInteger, 2 ],
+    [ IRNativeTag.appendByteString, 2 ],
+    [ IRNativeTag.lengthOfByteString, 1 ],
+    [ IRNativeTag.sliceByteString, 3 ],
+    [ IRNativeTag.equalsByteString, 2 ],
+    [ IRNativeTag.lessThanByteString, 2 ],
+    [ IRNativeTag.lessThanEqualsByteString, 2 ],
+    [ IRNativeTag.byteStringToInteger, 2 ],
+    [ IRNativeTag.andByteString, 3 ],
+    [ IRNativeTag.orByteString, 3 ],
+    [ IRNativeTag.xorByteString, 3 ],
+    [ IRNativeTag.complementByteString, 1 ],
+    [ IRNativeTag.shiftByteString, 2 ],
+    [ IRNativeTag.rotateByteString, 2 ],
+    [ IRNativeTag.countSetBits, 1 ],
+    [ IRNativeTag.findFirstSetBit, 1 ],
+    [ IRNativeTag._increment, 1 ],
+    [ IRNativeTag._decrement, 1 ],
+    [ IRNativeTag._isZero, 1 ],
+    [ IRNativeTag._not, 1 ],
+]);
+
+function isEffectFree( t: IRTerm ): boolean
+{
+    if( irMeta( t ).tracePoints?.length ) return false;
+    while( t instanceof IRHoisted )
+    {
+        t = t.hoisted;
+        if( irMeta( t ).tracePoints?.length ) return false;
+    }
+    if(
+        t instanceof IRFunc
+        || t instanceof IRRecursive
+        || t instanceof IRConst
+        || t instanceof IRVar
+        || t instanceof IRDelayed
+    ) return true;
+    if( t instanceof IRLetted ) return isEffectFree( t.value );
+    if( t instanceof IRConstr ) return Array.from( t.fields ).every( isEffectFree );
+    if( t instanceof IRApp )
+    {
+        const args: IRTerm[] = [];
+        let cur: IRTerm = t;
+        while( cur instanceof IRApp )
+        {
+            args.push( cur.arg );
+            cur = cur.fn instanceof IRHoisted ? cur.fn.hoisted : cur.fn;
+        }
+        if( !args.every( isEffectFree ) ) return false;
+        if( cur instanceof IRNative )
+        {
+            const arity = EFFECT_FREE_BUILTINS.get( cur.tag );
+            if( typeof arity === "number" && args.length <= arity ) return true;
+        }
+    }
+    return false;
+}
+
 function isSyntacticValue( t: IRTerm ): boolean
 {
-    while( t instanceof IRHoisted ) t = (t as IRHoisted).hoisted;
-    while( t instanceof IRLetted ) t = (t as IRLetted).value;
+    if( irMeta( t ).tracePoints?.length ) return false;
+    while( t instanceof IRHoisted )
+    {
+        t = (t as IRHoisted).hoisted;
+        if( irMeta( t ).tracePoints?.length ) return false;
+    }
+    while( t instanceof IRLetted )
+    {
+        t = (t as IRLetted).value;
+        if( irMeta( t ).tracePoints?.length ) return false;
+    }
     return (
         t instanceof IRFunc
         || t instanceof IRRecursive
@@ -201,7 +448,7 @@ type UseStats = {
  * only care about 0/1/many — but ALWAYS walks the whole tree, so we
  * correctly distinguish "1 trapped use" from "1 trapped + 1 more".
  */
-function countVarUses( body: IRTerm, p: symbol ): UseStats
+function countVarUses( body: IRTerm, p: symbol, allowImmediateApp: boolean = false ): UseStats
 {
     let count = 0;
     let firstUseTrapped = false;
@@ -241,9 +488,13 @@ function countVarUses( body: IRTerm, p: symbol ): UseStats
             const parent = t.parent;
             const isCaseContinuation =
                 parent instanceof IRCase
-                // direct continuation array membership
                 && Array.from( parent.continuations ).includes( t );
-            if( !isCaseContinuation ) childTrapped = true;
+            const isImmediateApp =
+                allowImmediateApp
+                && parent instanceof IRApp
+                && parent.fn === t
+                && t.params.length === 1;
+            if( !isCaseContinuation && !isImmediateApp ) childTrapped = true;
         }
 
         for( const c of t.children() ) stack.push( { node: c, trapped: childTrapped } );

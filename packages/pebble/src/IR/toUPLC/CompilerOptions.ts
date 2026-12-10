@@ -21,20 +21,27 @@ export interface CompilerUplcOptimizations {
      * 
      **/
     removeForceDelay: boolean;
+    /**
+     * Fold closed UPLC redexes at compile time when their evaluated constant
+     * is smaller or equal in flat bit-length (`default: false`).
+     **/
+    foldClosedConstants?: boolean;
 }
 
 export const productionUplcOptimizations: CompilerUplcOptimizations = Object.freeze({
     groupApplications: true,
     inlineSingleUse: true,
     simplifyWrappedPartialFuncApps: true,
-    removeForceDelay: true
+    removeForceDelay: true,
+    foldClosedConstants: false
 });
 
 export const debugUplcOptimizations: CompilerUplcOptimizations = Object.freeze({
     groupApplications: false,
     inlineSingleUse: false,
     simplifyWrappedPartialFuncApps: false,
-    removeForceDelay: true
+    removeForceDelay: true,
+    foldClosedConstants: false
 });
 
 export const defaultUplcOptimizations: CompilerUplcOptimizations = productionUplcOptimizations;
@@ -63,7 +70,8 @@ export function completeUplcOptimizations(
         groupApplications: options.groupApplications ?? complete.groupApplications,
         inlineSingleUse: options.inlineSingleUse ?? complete.inlineSingleUse,
         simplifyWrappedPartialFuncApps: options.simplifyWrappedPartialFuncApps ?? complete.simplifyWrappedPartialFuncApps,
-        removeForceDelay: options.removeForceDelay ?? complete.removeForceDelay
+        removeForceDelay: options.removeForceDelay ?? complete.removeForceDelay,
+        foldClosedConstants: options.foldClosedConstants ?? complete.foldClosedConstants
     };
 }
 

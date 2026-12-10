@@ -1,11 +1,13 @@
 import { IRApp, _ir_apps } from "../../../IRNodes/IRApp";
 import { IRCase } from "../../../IRNodes/IRCase";
 import { IRConst } from "../../../IRNodes/IRConst";
+import { IRConstr } from "../../../IRNodes/IRConstr";
 import { IRError } from "../../../IRNodes/IRError";
 import { IRFunc } from "../../../IRNodes/IRFunc";
 import { IRNative } from "../../../IRNodes/IRNative";
 import { IRRecursive } from "../../../IRNodes/IRRecursive";
 import { IRVar } from "../../../IRNodes/IRVar";
+import { irMeta } from "../../../sourceMap/irRanges";
 import type { IRTerm } from "../../../IRTerm";
 import { inlineSingleUseLetBindingsAndReturnRoot } from "../inlineSingleUseLetBindingsAndReturnRoot";
 
@@ -404,6 +406,37 @@ describe("inlineSingleUseLetBindings", () => {
         expect( isLetApp( out, p ) ).toBe( false );
         expect( containsVar( out, p ) ).toBe( false );
         expect( containsVar( out, x ) ).toBe( true );
+    });
+
+    test("scenario 12: IRCase(IRConstr(0, [a, b]), [λp,q. body]) inlines single-use & dead fields", () => {
+        const p = Symbol("p");
+        const q = Symbol("q");
+        const x = Symbol("x");
+        const body = _ir_apps( IRNative.addInteger, new IRVar( p ), new IRVar( x ) );
+        const root = new IRCase(
+            new IRConstr( 0, [ IRConst.int( 7 ), IRConst.int( 99 ) ] ),
+            [ new IRFunc( [ p, q ], body ) ]
+        );
+
+        const out = inlineSingleUseLetBindingsAndReturnRoot( root );
+
+        expect( out instanceof IRApp ).toBe( true );
+        expect( containsVar( out, p ) ).toBe( false );
+        expect( containsVar( out, q ) ).toBe( false );
+    });
+
+    test("scenario 13: arg is IRVar carrying tracePoints, multiple uses → NOT cloned", () => {
+        const p = Symbol("p");
+        const x = Symbol("x");
+        const tracedVar = new IRVar( x );
+        irMeta( tracedVar ).tracePoints = [ { trace: 0, when: 6, applied: p } ];
+        const body = _ir_apps( IRNative.addInteger, new IRVar( p ), new IRVar( p ) );
+        const root = letApp( p, tracedVar, body );
+
+        const out = inlineSingleUseLetBindingsAndReturnRoot( root );
+
+        expect( isLetApp( out, p ) ).toBe( true );
+        expect( countVar( out, p ) ).toBe( 2 );
     });
 
 });

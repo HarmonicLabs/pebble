@@ -2,6 +2,26 @@
 
 All notable changes to the **pebble compiler** (`@harmoniclabs/pebble`) are documented in this file.
 
+## v0.6.4
+
+Additional IR and UPLC optimization passes (`opt/pebble-v3-uplc` branch).
+
+### Optimizations
+
+- **Integer native constant folding & commutative hoisting (`rewriteNativesAppliedToConstantsAndReturnRoot`, `hoistPartialBuiltins`).**
+  Added constant `subtractInteger` and `multiplyInteger` folding plus trace-guarded `multiplyInteger`
+  partial application hoisting; extended `hoistPartialBuiltins` with commutative operand
+  canonicalization and integer builtins (`addInteger`, `subtractInteger`, `multiplyInteger`,
+  `equalsInteger`).
+- **Expanded single-use let-binding inliner (`inlineSingleUseLetBindingsAndReturnRoot`).**
+  Beta-reduces single-use, dead, and `IRVar` arguments across `Case(Constr(0, args), [IRFunc])`
+  multi-field packings and multi-parameter `IRApp`s, replaces quadratic root restarts with
+  local stack reprocessing, and preserves exact trace semantics by skipping cloning for
+  trace-bearing `IRVar`s.
+- **Closed UPLC constant folding (`foldClosedConstantsAndReturnRoot`, opt-in `uplcOptimizations.foldClosedConstants`).**
+  Evaluates closed constant redexes bottom-up and along top-level spine bindings using
+  `@harmoniclabs/plutus-machine`, replacing redexes only when flat encoding size does not grow.
+
 ## v0.6.3
 
 Windows path support, top-level `using` statements, compiler correctness fixes for mutable

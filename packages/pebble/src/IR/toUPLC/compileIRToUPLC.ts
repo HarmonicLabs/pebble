@@ -34,6 +34,7 @@ import { removeUnusedVarsAndReturnRoot } from "./subRoutines/removeUnusedVarsAnd
 import { IRRecursive } from "../IRNodes/IRRecursive";
 import { ensureProperlyForcedBuiltinsAndReturnRoot } from "./subRoutines/performUplcOptimizationsAndReturnRoot/ensureProperlyForcedBuiltinsAndReturnRoot";
 import { _debug_assertFreshHashes } from "../utils/assertFreshHashes";
+import { foldClosedConstantsAndReturnRoot } from "./subRoutines/foldClosedConstantsAndReturnRoot";
 
 
 
@@ -442,7 +443,11 @@ export function compileIRToUPLC(
         console.error( "===IR-DUMP-BEGIN===\n" + prettyIRText( term, 2 ) + "\n===IR-DUMP-END===" );
     }
 
-    const uplc = ToUplcCtx.root( marks ).convert( term );
+    let uplc = ToUplcCtx.root( marks ).convert( term );
+    if( options.uplcOptimizations?.foldClosedConstants === true )
+    {
+        uplc = foldClosedConstantsAndReturnRoot( uplc );
+    }
 
     if( !isClosedTerm( uplc ) ) {
         console.error(

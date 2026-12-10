@@ -93,6 +93,10 @@ export function rewriteNativesAppliedToConstantsAndReturnRoot( term: IRTerm ): I
 
         const { func, args } = appTerms;
         const [ fstArg, ...restArgs ] = args;
+        const preserveTraces = ( next: IRTerm ): IRTerm => {
+            prependTracePoints( next, irMeta( current ).tracePoints ?? undefined );
+            return next;
+        };
 
         if(
             isId( func )
@@ -431,9 +435,14 @@ export function rewriteNativesAppliedToConstantsAndReturnRoot( term: IRTerm ): I
                 && restArgs.length === 1
             ) {
                 const sndArg = restArgs[0];
+                const fstInt = getConstInt( fstArg );
                 const sndInt = getConstInt( sndArg );
-    
-                if( sndInt === BigInt( 1 ) ) {
+
+                if( typeof fstInt === "bigint" && typeof sndInt === "bigint" ) {
+                    modifyTermAndPushToReprocess( current, IRConst.int( fstInt - sndInt ) );
+                    continue;
+                }
+                else if( sndInt === BigInt( 1 ) ) {
                     // replace as `decr( fstArg )`
                     const newTerm = _ir_apps(
                         IRNative._decrement,
@@ -456,7 +465,47 @@ export function rewriteNativesAppliedToConstantsAndReturnRoot( term: IRTerm ): I
                     modifyTermAndPushToReprocess( current, newTerm );
                     continue;
                 }
-            }
+            } // subtractInteger
+            else if(
+                tag === IRNativeTag.multiplyInteger
+                && restArgs.length === 1
+                && !( irMeta( current ).tracePoints?.length )
+            ) {
+                const sndArg = restArgs[0];
+                const fstInt = getConstInt( fstArg );
+                const sndInt = getConstInt( sndArg );
+
+                if( typeof fstInt === "bigint" && typeof sndInt === "bigint" ) {
+                    modifyTermAndPushToReprocess( current, preserveTraces( IRConst.int( fstInt * sndInt ) ) );
+                    continue;
+                }
+                else if( typeof fstInt === "bigint" ) {
+                    const newTerm = preserveTraces( _ir_apps(
+                        new IRHoisted(
+                            _ir_apps(
+                                IRNative.multiplyInteger,
+                                fstArg
+                            )
+                        ),
+                        sndArg
+                    ) );
+                    modifyTermAndPushToReprocess( current, newTerm );
+                    continue;
+                }
+                else if( typeof sndInt === "bigint" ) {
+                    const newTerm = preserveTraces( _ir_apps(
+                        new IRHoisted(
+                            _ir_apps(
+                                IRNative.multiplyInteger,
+                                sndArg
+                            )
+                        ),
+                        fstArg
+                    ) );
+                    modifyTermAndPushToReprocess( current, newTerm );
+                    continue;
+                }
+            } // multiplyInteger
             else if(
                 tag === IRNativeTag.strictChooseList
                 && restArgs.length === 2

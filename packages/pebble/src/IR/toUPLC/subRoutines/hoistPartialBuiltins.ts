@@ -27,6 +27,10 @@ const hoistablePartialBuiltinArity: ReadonlyMap<IRNativeTag, number> = new Map<I
     [ IRNativeTag.appendByteString, 2 ],
     [ IRNativeTag.consByteString, 2 ],
     [ IRNativeTag.byteStringToInteger, 2 ],
+    [ IRNativeTag.addInteger, 2 ],
+    [ IRNativeTag.subtractInteger, 2 ],
+    [ IRNativeTag.multiplyInteger, 2 ],
+    [ IRNativeTag.equalsInteger, 2 ],
 ]);
 
 function isAtomicValue( t: IRTerm ): boolean
@@ -103,10 +107,73 @@ export function hoistPartialBuiltins( root: IRTerm ): boolean
         return true;
     }
 
+    function atomRank( t: IRTerm ): number
+    {
+        if( irMeta( t ).tracePoints?.length ) return Number.POSITIVE_INFINITY;
+        if( t instanceof IRConst ) return -1;
+        if( t instanceof IRVar ) return symBindDepth.get( t.name ) ?? Number.POSITIVE_INFINITY;
+        return Number.POSITIVE_INFINITY;
+    }
+
+    function maybeSwapCommutativePair( appB: IRApp, appA: IRApp ): void
+    {
+        if(
+            irMeta( appB ).tracePoints?.length
+            || irMeta( appA ).tracePoints?.length
+        ) return;
+        const a = appA.arg;
+        const b = appB.arg;
+        const rankB = atomRank( b );
+        if( rankB === Number.POSITIVE_INFINITY ) return;
+        const rankA = atomRank( a );
+        const shouldSwap =
+            rankB < rankA
+            || ( rankB === rankA && a instanceof IRVar && b instanceof IRVar && b.hash < a.hash );
+        if( !shouldSwap ) return;
+        const newA = b.clone();
+        const newB = a.clone();
+        _modifyChildFromTo( appA, a, newA );
+        _modifyChildFromTo( appB, b, newB );
+    }
+
+    function tryCanonicalizeCommutative( node: IRApp ): void
+    {
+        if( !( node.fn instanceof IRApp ) ) return;
+        const app1 = node.fn;
+        const head1 = app1.fn instanceof IRHoisted ? app1.fn.hoisted : app1.fn;
+        if(
+            head1 instanceof IRNative
+            && (
+                head1.tag === IRNativeTag.addInteger
+                || head1.tag === IRNativeTag.multiplyInteger
+                || head1.tag === IRNativeTag.equalsInteger
+            )
+        ) {
+            maybeSwapCommutativePair( node, app1 );
+            return;
+        }
+        if( app1.fn instanceof IRApp )
+        {
+            const app0 = app1.fn;
+            const head0 = app0.fn instanceof IRHoisted ? app0.fn.hoisted : app0.fn;
+            if(
+                head0 instanceof IRNative
+                && (
+                    head0.tag === IRNativeTag.andByteString
+                    || head0.tag === IRNativeTag.orByteString
+                    || head0.tag === IRNativeTag.xorByteString
+                )
+            ) {
+                maybeSwapCommutativePair( node, app1 );
+            }
+        }
+    }
+
     function scan( node: IRTerm, repeatedDepth: number ): void
     {
         if( node instanceof IRApp )
         {
+            tryCanonicalizeCommutative( node );
             const match = matchPartialBuiltin( node );
             if( match )
             {
