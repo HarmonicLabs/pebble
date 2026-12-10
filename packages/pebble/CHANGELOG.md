@@ -4,12 +4,44 @@ All notable changes to the **pebble compiler** (`@harmoniclabs/pebble`) are docu
 
 ## v0.6.3
 
-Windows: `pebble compile` and `pebble export` work, and so does a project of several files
-under `pebble test`. Nothing changes on Linux and macOS, and a program compiles to the same
-bytes as with 0.6.2 on every system.
+Windows path support, top-level `using` statements, compiler correctness fixes for mutable
+variables and loops, and Plutus V3 UPLC optimization passes (partial-builtin hoisting,
+V3 bitwise totality, and post-let eta-reduction).
+
+### Language
+
+- **Top-level `using` statements.** Module-level `using { ... } = std.builtins;` and
+  `using alias = ns;` declarations (previously parsed but ignored at top level) are now
+  resolved across module scopes before function bodies are compiled.
+- **Callable function-valued struct fields.** Calling a function stored in a struct field
+  now expressifies cleanly without failing variable lookup.
+
+### Optimizations
+
+- **Hoisting under-saturated pure builtin applications (`hoistPartialBuiltins`).** Closed and
+  loop-invariant partial applications of pure builtins (`andByteString`, `orByteString`,
+  `xorByteString`, `sliceByteString`, `integerToByteString`, `appendByteString`,
+  `consByteString`, `byteStringToInteger`) are hoisted out of loops and reusable functions
+  and deduplicated across shared prefixes.
+- **Plutus V3 bitwise totality and floating.** Added all total Plutus V3 bitwise builtins
+  and under-saturated partial builtins to `isSafeToFloatOutOfLambda` and `expressify` /
+  `loopResultIsForced`, preserving `forceHoist` metadata in `replaceHoistedWithLetted` with
+  hash-cache short-circuiting.
+- **Post-let eta-reduction.** Extended `etaReduceLambdasAndReturnRoot` to run post-let with
+  Plutus V3 builtin arities, multi-parameter `IRFunc` application-spine tracking, and a
+  let-redex guard preserving `trace` elimination invariants.
+- **Compile-time scaling on deep IR/TIR graphs.** O(1) `expandedWeight` caching and shared
+  expression references in `TirLettedExpr.clone()`, fast-path non-recursive check in
+  anonymous `TirFuncExpr.isRecursive()`, and constant folding for negative integer literals
+  in `TirUnaryMinus`.
 
 ### Fixes
 
+- **Prevented re-expressifying already-expressified `TirLettedExpr` bodies.** Re-walking
+  previously expressified `TirLettedExpr` nodes in later scopes where a mutable `let` had
+  been reassigned could corrupt lexical capture or create a self-cycle in `deps()`.
+- **Deterministic `TirWhileStmt.deps()` ordering.** Sorted loop dependency lists so
+  generated loop parameter order is deterministic across runs.
 - **A project under a Windows path compiles.** On Windows `pebble compile` and
   `pebble export` stopped, whatever the project, with
   `entry file does not exist: C:\project//C:\project/src/index.pebble`. The compiler builds
