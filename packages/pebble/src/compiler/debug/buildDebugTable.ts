@@ -26,6 +26,8 @@ export interface DebugTable {
     readonly loopAt: readonly ( DebugFunction | undefined )[];
     /** for lambdas: the variables the value they bind holds */
     readonly bindsAt: readonly ( readonly DebugBinding[] | undefined )[];
+    /** for lambdas: the IR symbol description, when present (used to label hoisted bindings) */
+    readonly lambdaNameAt: readonly ( string | undefined )[];
     /** the variables whose value a term computes */
     readonly valueAt: readonly ( readonly DebugBinding[] | undefined )[];
     /** the assert statement whose condition a term is the root of */
@@ -60,6 +62,7 @@ export function buildDebugTable( args: BuildDebugTableArgs ): DebugTable
     const callRangeAt: ( SourceRange | undefined )[] = new Array( n ).fill( undefined );
     const loopAt: ( DebugFunction | undefined )[] = new Array( n ).fill( undefined );
     const bindsAt: ( readonly DebugBinding[] | undefined )[] = new Array( n ).fill( undefined );
+    const lambdaNameAt: ( string | undefined )[] = new Array( n ).fill( undefined );
     const valueAt: ( readonly DebugBinding[] | undefined )[] = new Array( n ).fill( undefined );
     const assertAt: ( DebugStmt | undefined )[] = new Array( n ).fill( undefined );
     const assertNegatedAt: boolean[] = new Array( n ).fill( false );
@@ -102,6 +105,10 @@ export function buildDebugTable( args: BuildDebugTableArgs ): DebugTable
         if( term instanceof Lambda )
         {
             const sym = debug.lambdaBinds.get( term );
+            if( sym !== undefined && typeof sym.description === "string" && sym.description.length > 0 )
+            {
+                lambdaNameAt[i] = sym.description;
+            }
             const bindings = sym !== undefined ? debug.bindingsOfSymbol( sym ) : undefined;
             if( bindings !== undefined && bindings.length > 0 ) bindsAt[i] = unionBindings( undefined, bindings );
         }
@@ -116,6 +123,7 @@ export function buildDebugTable( args: BuildDebugTableArgs ): DebugTable
         callRangeAt,
         loopAt,
         bindsAt,
+        lambdaNameAt,
         valueAt,
         assertAt,
         assertNegatedAt,

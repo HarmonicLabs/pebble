@@ -17,6 +17,16 @@ import { DebugCollector } from "./debug/DebugCollector";
 import { collectDebugStructure } from "./debug/collectDebugStructure";
 import { buildDebugTable, DebugTable } from "./debug/buildDebugTable";
 import { DebugRun } from "../debugger/DebugRun";
+import {
+    buildProfileCoverage,
+    CoverageRunRecord,
+    jsonSafeInputValue,
+    precomputeProfileData,
+    profileEvaluation,
+    ProfileCoverageInput,
+    ProfileReport,
+    ProfileSortKey,
+} from "../profiler";
 import type { UplcMarks } from "../IR/sourceMap/uplcMarks";
 import type { StrippedTrace } from "../IR/sourceMap/irTraces";
 import { IRDelayed } from "../IR/IRNodes/IRDelayed";
@@ -155,6 +165,13 @@ export class Compiler
         return { bytes: compiled.bytes, sourceMap: compiled.sourceMap() };
     }
 
+    /** like `exportWithSourceMap`, plus debug information (the compiled program bytes are identical) */
+    async exportWithDebugInfo( config: Partial<ExportOptions> & HasFuncitonName ): Promise<CompiledWithDebugInfo>
+    {
+        const compiled = await this._exportProgram( this._exportOptions( config ), true );
+        return { bytes: compiled.bytes, sourceMap: compiled.sourceMap(), debugTable: compiled.debugTable!() };
+    }
+
     private _exportOptions( config: Partial<ExportOptions> & HasFuncitonName ): ExportOptions
     {
         const cfg: ExportOptions = {
@@ -169,7 +186,7 @@ export class Compiler
         return cfg;
     }
 
-    private async _exportProgram( cfg: ExportOptions ): Promise<CompiledProgram>
+    private async _exportProgram( cfg: ExportOptions, collectDebugInfo: boolean = false ): Promise<CompiledProgram>
     {
         const astCompiler = new AstCompiler( cfg, this.io, this.diagnostics );
         const program = await astCompiler.export( cfg.functionName, cfg.entry );
@@ -189,7 +206,7 @@ export class Compiler
                 " error diagnostic messages; first message: " + errs[0].toString()
             );
         }
-        return this._compileBackend( cfg, program );
+        return this._compileBackend( cfg, program, collectDebugInfo );
     }
 
     async run( config?: Partial<CompilerOptions> )
@@ -349,6 +366,306 @@ export class Compiler
         return {
             ...compiled,
             run: new DebugRun( recording, compiled.debugTable, indexProgram( program ) ),
+        };
+    }
+
+    /**
+     * Profiles one test (`unit` or `property`) using streaming CEK hooks with `O(termCount)`
+     * memory. For property tests, runs `runs` fuzz seeds (default 20) to report the worst-case
+     * execution budget, worst seed, and multi-run line coverage.
+     */
+    async profileTest( config: Partial<CompilerOptions> & {
+        name: string;
+        runs?: number;
+        seed?: number;
+        sort?: ProfileSortKey;
+        topHotLines?: number;
+        costModel?: RecordEvaluationOptions["costModel"];
+        budget?: ExBudget;
+        forceFallback?: boolean;
+    } ): Promise<ProfileTestResult>
+    {
+        const {
+            name,
+            runs: requestedRuns,
+            seed: requestedSeed,
+            sort = "fee",
+            topHotLines = 15,
+            costModel,
+            budget,
+            forceFallback,
+            ...compileOverrides
+        } = config;
+        const cfg: CompilerOptions = {
+            ...this.cfg,
+            ...compileOverrides,
+            silent: true,
+            addMarker: false,
+        };
+        const all = await this._discoverTests( cfg );
+        if( all.length === 0 )
+        {
+            const firstErr = this.diagnostics.find( d => d.category === DiagnosticCategory.Error );
+            if( firstErr !== undefined ) throw new Error( "compile error: " + firstErr.toString() );
+        }
+        const exact = all.filter( t => t.name === name );
+        const candidates = exact.length > 0 ? exact : all.filter( t => t.name.includes( name ) );
+        if( candidates.length === 0 ) throw new Error( `no test named "${name}"` + ( all.length > 0 ? `; the tests are: ${all.map( t => t.name ).join( ", " )}` : "" ) );
+        if( candidates.length > 1 ) throw new Error( `"${name}" names more than one test: ${candidates.map( t => t.name ).join( ", " )}` );
+
+        const desc = candidates[0];
+        const isProperty = desc.fuzzerInfos.length > 0;
+
+        // Fresh AstCompiler pass so expressify starts clean
+        const localDiagnostics: DiagnosticMessage[] = [];
+        const astCompiler = new AstCompiler( cfg, this.io, localDiagnostics );
+        await astCompiler.compileFile( cfg.entry, true );
+        const firstErr = localDiagnostics.find( d => d.category === DiagnosticCategory.Error );
+        if( firstErr !== undefined )
+        {
+            throw new Error( "compile error: " + firstErr.toString() );
+        }
+        const fn = astCompiler.program.functions.get( desc.tirFuncName );
+        if( !( fn instanceof TirFuncExpr ) )
+        {
+            throw new Error( `test function "${desc.name}" not found after re-parse` );
+        }
+        astCompiler.program.contractTirFuncName = desc.tirFuncName;
+
+        const compiled = this._compileBackend( cfg, astCompiler.program, true );
+        const uplcProgram = parseUPLC( compiled.bytes );
+        const body = uplcProgram.body;
+        const debugTable = compiled.debugTable!();
+        const sourceMap = compiled.sourceMap();
+        const precomputed = precomputeProfileData( body, compiled.bytes, debugTable, cfg.root );
+
+        if( !isProperty )
+        {
+            const term = new Force( body );
+            const res = profileEvaluation({
+                term,
+                program: body,
+                bytes: compiled.bytes,
+                debugTable,
+                costModel,
+                budget,
+                root: cfg.root,
+                title: `test ${desc.name}`,
+                sort,
+                topHotLines,
+                precomputed,
+                forceFallback,
+            });
+            return {
+                name: desc.name,
+                kind: "unit",
+                report: res.report,
+                bytes: compiled.bytes,
+                sourceMap,
+                debugTable,
+            };
+        }
+
+        // Property test profiling across N fuzz seeds
+        const unsupported = desc.fuzzerInfos.find( fi => fi.kind === "unsupported" );
+        if( unsupported )
+        {
+            throw new Error( `property test "${desc.name}" cannot be profiled: ${( unsupported as any ).reason}` );
+        }
+
+        const viaBodies = new Map<string, UPLCTerm>();
+        for( const fi of desc.fuzzerInfos )
+        {
+            if( fi.kind !== "via" || viaBodies.has( fi.tirFuncName ) ) continue;
+            const viaDiagnostics: DiagnosticMessage[] = [];
+            const viaCompiler = new AstCompiler( cfg, this.io, viaDiagnostics );
+            await viaCompiler.compileFile( cfg.entry, true );
+            const err = viaDiagnostics.find( d => d.category === DiagnosticCategory.Error );
+            if( err ) throw new Error( "fuzzer compile error: " + err.toString() );
+            if( !( viaCompiler.program.functions.get( fi.tirFuncName ) instanceof TirFuncExpr ) )
+            {
+                throw new Error( `fuzzer entry '${fi.tirFuncName}' not found after re-parse` );
+            }
+            viaCompiler.program.contractTirFuncName = fi.tirFuncName;
+            const viaCompiled = this._compileBackend( cfg, viaCompiler.program );
+            viaBodies.set( fi.tirFuncName, parseUPLC( viaCompiled.bytes ).body );
+        }
+
+        const totalRuns = Math.max( 1, requestedRuns ?? 20 );
+        const baseSeed = requestedSeed ?? 0;
+        const coverageTermHits = new Uint32Array( debugTable.termCount );
+        const runRecords: CoverageRunRecord[] = [];
+
+        let worstScore = -1;
+        let worstRunIndex = 0;
+        let worstSeed = baseSeed;
+        let worstTerm: UPLCTerm | undefined = undefined;
+        let worstInputs: ProfileCoverageInput[] | undefined = undefined;
+
+        for( let k = 0; k < totalRuns; k++ )
+        {
+            // Keep k=0 identical to `--seed baseSeed --runs 1`; avoid duplicating seed=0 and seed=1
+            const iterSeed = k === 0 ? baseSeed : ( baseSeed === 0 ? k + 1 : ( ( baseSeed + k ) | 0 ) );
+            const prng = new PRNG( iterSeed );
+            const inputs: ProfileCoverageInput[] = [];
+            const args: UPLCTerm[] = [];
+
+            for( let p = 0; p < desc.fuzzerInfos.length; p++ )
+            {
+                const fi = desc.fuzzerInfos[p];
+                const paramName = desc.paramNames[p] ?? `param${p}`;
+                if( fi.kind === "typed" )
+                {
+                    const sample = sampleForType( fi.type, prng );
+                    inputs.push({ name: paramName, value: jsonSafeInputValue( _sampleInputValue( sample ) ) });
+                    args.push( sample.term() );
+                }
+                else if( fi.kind === "via" )
+                {
+                    const fuzzSeed = BigInt( prng.next32() );
+                    const fuzzResult = Machine.eval(
+                        new Application( viaBodies.get( fi.tirFuncName )!, UPLCConst.int( fuzzSeed ) )
+                    );
+                    if( fuzzResult.result instanceof CEKError )
+                    {
+                        throw new Error( `'via' fuzzer for parameter '${paramName}' errored (seed=${iterSeed}): ${fuzzResult.result.msg ?? ""}` );
+                    }
+                    if( !( fuzzResult.result instanceof CEKConst ) )
+                    {
+                        throw new Error( `'via' fuzzer for parameter '${paramName}' returned a non-constant value` );
+                    }
+                    const fuzzedConst = new UPLCConst( fuzzResult.result.type, fuzzResult.result.value as any );
+                    inputs.push({ name: paramName, value: showUPLCConstValue( fuzzResult.result.value ) });
+                    args.push( fuzzedConst );
+                }
+            }
+
+            let app: UPLCTerm = body;
+            for( const arg of args ) app = new Application( app, arg );
+
+            const res = profileEvaluation({
+                term: app,
+                program: body,
+                bytes: compiled.bytes,
+                debugTable,
+                costModel,
+                budget,
+                root: cfg.root,
+                sort,
+                topHotLines,
+                precomputed,
+                forceFallback,
+            });
+
+            const hits = res.termHits;
+            for( let t = 0; t < coverageTermHits.length; t++ ) coverageTermHits[t] += hits[t];
+
+            const s = res.report.summary;
+            runRecords.push({
+                runIndex: k,
+                seed: iterSeed,
+                passed: s.passed,
+                cpu: s.cpu,
+                mem: s.mem,
+                inputs,
+            });
+
+            const score = sort === "cpu" ? s.cpu : sort === "mem" ? s.mem : s.feeLovelace * 1e9 + s.mem;
+            if( worstTerm === undefined || score > worstScore )
+            {
+                worstScore = score;
+                worstRunIndex = k;
+                worstSeed = iterSeed;
+                worstTerm = app;
+                worstInputs = inputs;
+            }
+        }
+
+        // Produce final worst-case report with aggregated multi-run coverage hits for hints
+        const finalRes = profileEvaluation({
+            term: worstTerm!,
+            program: body,
+            bytes: compiled.bytes,
+            debugTable,
+            costModel,
+            budget,
+            root: cfg.root,
+            title: `test ${desc.name} (worst of ${totalRuns} runs, seed=${worstSeed})`,
+            sort,
+            topHotLines,
+            precomputed,
+            coverageTermHits,
+            forceFallback,
+        });
+        finalRes.report.coverage = buildProfileCoverage({
+            baseSeed,
+            runs: runRecords,
+            worstRunIndex,
+            worstSeed,
+            worstInputs,
+            coverageTermHits,
+            debugTable,
+            root: cfg.root,
+        });
+
+        return {
+            name: desc.name,
+            kind: "property",
+            report: finalRes.report,
+            bytes: compiled.bytes,
+            sourceMap,
+            debugTable,
+        };
+    }
+
+    /**
+     * Profiles a saved script evaluation against this project's compiled program.
+     * Verifies `programHash` via `findMappedProgram` (same as `debugScript`).
+     */
+    async profileScript( config: Partial<CompilerOptions> & {
+        term: UPLCTerm;
+        version?: UPLCVersion | string;
+        costModel?: RecordEvaluationOptions["costModel"];
+        budget?: ExBudget;
+        sort?: ProfileSortKey;
+        topHotLines?: number;
+        title?: string;
+        forceFallback?: boolean;
+    } ): Promise<ProfileScriptResult>
+    {
+        const {
+            term,
+            version,
+            costModel,
+            budget,
+            sort = "fee",
+            topHotLines = 15,
+            title,
+            forceFallback,
+            ...compileConfig
+        } = config;
+        const compiled = await this.compileWithDebugInfo( compileConfig );
+        const program = findMappedProgram( term, compiled.sourceMap, version );
+        if( program === undefined ) throw new Error(
+            "the script is not the program this project compiles to (no part of it has the source map's programHash " +
+            compiled.sourceMap.programHash + "); compile the version of the project the script comes from"
+        );
+        const res = profileEvaluation({
+            term,
+            program,
+            bytes: compiled.bytes,
+            debugTable: compiled.debugTable,
+            costModel,
+            budget,
+            root: compileConfig.root ?? this.cfg.root,
+            title,
+            sort,
+            topHotLines,
+            forceFallback,
+        });
+        return {
+            ...compiled,
+            report: res.report,
         };
     }
 
@@ -980,6 +1297,19 @@ export interface DebugTestResult {
 
 export interface DebugScriptResult extends CompiledWithDebugInfo {
     run: DebugRun;
+}
+
+export interface ProfileTestResult {
+    name: string;
+    kind: "unit" | "property";
+    report: ProfileReport;
+    bytes: Uint8Array;
+    sourceMap: UPLCSourceMap;
+    debugTable: DebugTable;
+}
+
+export interface ProfileScriptResult extends CompiledWithDebugInfo {
+    report: ProfileReport;
 }
 
 export interface ExportOptions extends CompilerOptions, HasFuncitonName {

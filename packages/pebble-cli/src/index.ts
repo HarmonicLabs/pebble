@@ -11,6 +11,7 @@ import { prettyPrintUplcFromFile } from "./uplc/pretty/prettyPrintUplcFromFile";
 import { pebbleRepl } from "./repl/pebbleRepl";
 import { runTestsCommand } from "./test/runTestsCommand";
 import { debugCommand } from "./debug/debugCommand";
+import { profileCommand } from "./profile/profileCommand";
 
 const program = new Command();
 
@@ -143,6 +144,31 @@ program.command("debug [path]")
             maxStates: opts.maxStates,
             propertyRuns: opts.propertyRuns,
             seed: opts.seed,
+        });
+    });
+
+program.command("profile [path]")
+    .description("Profile execution budget (CPU/mem/fees), builtins, hot lines, script size, and optimization hints for a test (--test) or a saved script evaluation (--eval)")
+    .option("-c, --config <string>", "The config file path", "./pebble.config.json")
+    .option("--test <name>", "Profile the test with this name (or part of it), among the tests of [path] (default: the current directory)")
+    .option("--eval <file>", "Replay and profile a saved script evaluation (buildooor's `saveFailedEvaluations`) against this project's program")
+    .option("--runs <n>", "Number of fuzz runs for property tests (default 20)")
+    .option("--seed <int>", "Base seed for the property-test PRNG (default 0)")
+    .option("--json", "Emit compact, deterministic JSON output on stdout")
+    .option("--diff <file>", "Compare against a baseline profile JSON and report exact deltas")
+    .option("--top <n>", "Show at most n entries per table/section")
+    .option("--sort <metric>", "Sort functions/builtins by fee, cpu, mem, or size (default fee)", "fee")
+    .action( async ( target, opts ) => {
+        await profileCommand( target, {
+            config: opts.config,
+            test: opts.test,
+            eval: opts.eval,
+            runs: opts.runs,
+            seed: opts.seed,
+            json: opts.json === true,
+            diff: opts.diff,
+            top: opts.top,
+            sort: opts.sort,
         });
     });
 
