@@ -10,6 +10,9 @@ import { TirExpr } from "../../tir/expressions/TirExpr";
 import { TirFromDataExpr } from "../../tir/expressions/TirFromDataExpr";
 import { TirHoistedExpr } from "../../tir/expressions/TirHoistedExpr";
 import { TirLettedExpr } from "../../tir/expressions/TirLettedExpr";
+import { TirLitObjExpr } from "../../tir/expressions/litteral/TirLitObjExpr";
+import { TirLitNamedObjExpr } from "../../tir/expressions/litteral/TirLitNamedObjExpr";
+import { TirParentesizedExpr } from "../../tir/expressions/TirParentesizedExpr";
 import { TirNativeFunc } from "../../tir/expressions/TirNativeFunc";
 import { data_t, int_t } from "../../tir/program/stdScope/stdScope";
 import { TirAssertStmt } from "../../tir/statements/TirAssertStmt";
@@ -428,6 +431,50 @@ export class ExpressifyCtx
         );
     }
 
+    /**
+     * The fields of a variable of a single-constructor data struct bound to a struct literal:
+     * the literal's values. Each value becomes a letted of its own, held by the literal and read
+     * by the field: a field read decodes nothing, and a value read through the field and through
+     * the variable is evaluated once (PEBBLE_BUGS 97). A value that is itself such a literal is
+     * shared the same way, one level down.
+     *
+     * Returns the names of the fields' letteds, to register as the variable's properties, or
+     * `undefined` (and changes nothing) when the literal does not give every field.
+     */
+    shareStructLiteralFields(
+        varName: string,
+        literal: TirLitObjExpr | TirLitNamedObjExpr,
+        structType: TirDataStructType
+    ): Map<string, string> | undefined
+    {
+        const constr = structType.constructors[0];
+        const valueIdxs = constr.fields.map( f => literal.fieldNames.findIndex( n => n.text === f.name ) );
+        if( valueIdxs.some( i => i < 0 ) ) return undefined;
+
+        const fieldsMap: Map<string, string> = new Map();
+        for( let i = 0; i < constr.fields.length; i++ )
+        {
+            const field = constr.fields[i];
+            const valueIdx = valueIdxs[i];
+            const value = literal.values[valueIdx];
+            const fieldVarName = getUniqueInternalName(`${varName}_${field.name}`);
+
+            // first the literal inside, if any: its values are shared before it is
+            const fieldType = getUnaliased( field.type );
+            const inner = unwrapStructLiteral( value );
+            const nestedFields = (
+                inner
+                && fieldType instanceof TirDataStructType
+                && fieldType.constructors.length === 1
+            ) ? this.shareStructLiteralFields( fieldVarName, inner, fieldType ) : undefined;
+
+            literal.values[valueIdx] = this.introduceLettedConstant( fieldVarName, value, value.range );
+            fieldsMap.set( field.name, fieldVarName );
+            if( nestedFields ) this.properties.set( fieldVarName, nestedFields );
+        }
+        return fieldsMap;
+    }
+
     introduceDeconstrDataLettedFields(
         stmt: TirNamedDeconstructVarDecl,
         lettedInitExpr: TirLettedExpr
@@ -725,4 +772,11 @@ export class ExpressifyCtx
             nestedDeconstructs
         };
     }
+}
+
+/** `expr` if it is a struct literal (in parentheses or not), `undefined` otherwise */
+export function unwrapStructLiteral( expr: TirExpr ): TirLitObjExpr | TirLitNamedObjExpr | undefined
+{
+    while( expr instanceof TirParentesizedExpr ) expr = expr.expr;
+    return expr instanceof TirLitObjExpr || expr instanceof TirLitNamedObjExpr ? expr : undefined;
 }
