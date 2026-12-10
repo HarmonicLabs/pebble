@@ -32,7 +32,7 @@ import { TirDataStructType, TirSoPStructType } from "../../tir/types/TirStructTy
 import { getUnaliased } from "../../tir/types/utils/getUnaliased";
 import { pairConstructorOf } from "../../tir/types/utils/pairConstructorOf";
 import { TirUnConstrDataResultT } from "../../tir/types/TirNativeType";
-import { ExpressifyCtx } from "./ExpressifyCtx";
+import { ExpressifyCtx, unwrapStructLiteral } from "./ExpressifyCtx";
 import { expressifyVarAssignmentStmt } from "./expressifyVarAssignmentStmt";
 import { isSingleConstrStruct } from "./isSingleConstrStruct";
 import { expressifyVars } from "./expressifyVars";
@@ -212,6 +212,14 @@ export function expressifyFuncBody(
             const initWasSharedExpr =
                 initExpr instanceof TirVariableAccessExpr
                 || initExpr instanceof TirLettedExpr;
+            // a struct literal of a single-constructor data struct: its fields are its values,
+            // shared before the variable is made of it (see `shareStructLiteralFields`)
+            const literal = unwrapStructLiteral( initExpr );
+            const literalFields = (
+                literal
+                && stmt.type instanceof TirDataStructType
+                && stmt.type.constructors.length === 1
+            ) ? ctx.shareStructLiteralFields( stmt.name, literal, stmt.type ) : undefined;
             const lettedExpr = ctx.introduceLettedConstant(
                 stmt.name,
                 initExpr,
@@ -273,9 +281,19 @@ export function expressifyFuncBody(
             }
             else if( stmt.type instanceof TirDataStructType )
             {
+                if( literalFields )
+                {
+                    ctx.properties.set( stmt.name, literalFields );
+                    continue;
+                }
+                // the fields are read from the variable (`lettedExpr`), not from its initializer:
+                // extractors built on a copy of the initializer evaluated it once for the fields and
+                // once more wherever the variable itself is used (returned, passed, put in another
+                // value), and a call there ran twice (PEBBLE_BUGS 97). Read once, the variable is
+                // inlined into the extractor, as the initializer was.
                 ctx.introduceSingleConstrDataLettedFields(
                     stmt.name,
-                    stmt.initExpr,
+                    lettedExpr,
                     stmt.type
                 );
                 continue;

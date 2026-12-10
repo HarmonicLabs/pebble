@@ -2750,3 +2750,51 @@ spelling; a data constant with maps and lists reads back);
 `plutus-data/src/__tests__/Data.toString.test.ts` (27 tests run where 16 did).
 Three assertions in plutus-machine's `evalAsync.test.ts` spelled the old
 `(con boolean …)` and were updated.
+
+## BUG 97 — a call evaluated twice, found with the published 0.6.2 (2026-12-10)
+
+### BUG 97 — HIGH (cost): a struct `const` bound to a call ran the call twice when one of its fields was read and the `const` itself was used as well — FIXED (2026-12-10)
+
+> **FIXED.** A `const` (or `let`) of a single-constructor data struct has, where it is
+> declared, a letted extractor for each of its fields
+> (`ExpressifyCtx.introduceSingleConstrDataLettedFields`): `v.n` reads
+> `§v_n = fromData<int>( §v_fields[1] )`, `§v_fields = sndPair( unConstrData( … ) )`.
+> `expressifyFuncBody` built them on the declaration's initializer (`stmt.initExpr`), not on
+> the variable it had just made of it (`lettedExpr`). The variable and the extractors then
+> held two copies of the initializer, and the copy inside the extractors was not a letted
+> value, so the backend, which shares letted values by their hash, had nothing to share: a
+> program that read a field of the `const` and also used the `const` itself evaluated the
+> initializer twice. A call there ran twice (same result, twice the cost). Bound to a struct
+> literal, the same: the field was read from the literal's value, and a call in the literal
+> ran once for the field and once for the variable.
+>
+> The extractors are built on the variable now, as the destructuring of a struct and the
+> elements of an array deconstruction already were; a variable read only through its fields
+> is inlined into the extractor, as its initializer was. A struct literal's fields are its
+> values (`ExpressifyCtx.shareStructLiteralFields`): each becomes a letted of its own, held by
+> the literal and read by the field, so a field read decodes nothing and each value is
+> evaluated once.
+>
+> **Which programs paid twice.** A `const` or `let` of a single-constructor data struct (not
+> a `runtime` struct), bound to anything but a variable (a call, a field of a call, a struct
+> literal holding a call), with a field read as `v.f` (directly, in a lambda, or a field of a
+> field, `v.inner.n`), and the variable itself used too: returned, alone, in an `Optional` or
+> in another struct, passed to a function, compared. The initializer ran twice wherever both
+> were reached. Not affected: a field read by destructuring (`const Pair{ n } = v;`), a
+> `runtime` struct, a variable read only through its fields, or only as a whole.
+>
+> Measured (a call of 100 BLAKE2b-256 hashes): the reduction below took 132.0 million steps,
+> 67.5 million now, for 67.0 million when the call runs once; the script is 2 bytes shorter.
+> Of the 12 scripts of this repository's examples, 10 compile to the same bytes;
+> `plutus-v4-musashi` is 265 bytes (295 before: its state's fields are read from the literal
+> the contract makes of them, no longer decoded), `the-cardano-masterpiece`'s stewardship 4,727
+> (4,751: each output taken with `outs.head()`, passed to a function and its `datum`
+> read, was taken twice). The examples' tests cost
+> what they did. Tests: `compiler.structConstEvaluatedOnce.0_6_2.test.ts`.
+
+```pebble
+struct Pair { Pair { a: bytes, n: int } }
+function vouched( p: Pair ): Pair { assert heavy( p.a ).length() == 32; return p; }
+function through( p: Pair ): Pair { const v = vouched( p ); assert v.n >= 0; return v; }
+// `through( p ).a.length()` ran `vouched( p )` twice: once for `v.n`, once for the `v` returned
+```
