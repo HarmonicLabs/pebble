@@ -60,6 +60,10 @@ import { DiagnosticCategory } from "../../diagnostics/DiagnosticCategory";
 import { VarStmt } from "../../ast/nodes/statements/VarStmt";
 import { _firstDeclStmtRange, _compileSimpleVarDecl } from "./internal/statements/_compileVarStmt";
 import { _compileTestStmt } from "./internal/statements/_compileTestStmt";
+import { _compileUsingStmt } from "./internal/statements/_compileUsingStmt";
+import { _compileUsingAliasStmt } from "./internal/statements/_compileUsingAliasStmt";
+import { UsingAliasStmt, UsingPath, UsingStmt } from "../../ast/nodes/statements/UsingStmt";
+import { resolveNamespacePath } from "./utils/resolveNamespacePath";
 import { SourceTypeMap, CheckResult } from "../SourceTypeMap";
 import { isIdentifier } from "../../utils/text";
 import { TestStmt } from "../../ast/nodes/statements/TestStmt";
@@ -477,6 +481,15 @@ export class AstCompiler extends DiagnosticEmitter
             info.srcExports
         );
 
+        // bind top-level namespace `using` statements early so types (e.g.
+        // `using { G1 } = std.crypto.bls12_381;`) and builtins/values are in
+        // scope for all subsequent declarations in this file.
+        this._consumeTopLevelUsings(
+            info.stmts,
+            info.topLevelScope,
+            true // namespacesOnly
+        );
+
         // collect top level **type** (struct and aliases) declarations.
         // `type X = redeemerof C;` aliases are deferred: they resolve
         // through contract symbols that only exist after the
@@ -540,6 +553,14 @@ export class AstCompiler extends DiagnosticEmitter
             );
         }
 
+        // bind any remaining top-level `using` statements (struct-constructor
+        // destructuring, cycle-deferred namespaces, or diagnostics on invalid RHS)
+        this._consumeTopLevelUsings(
+            info.stmts,
+            info.topLevelScope,
+            false // namespacesOnly
+        );
+
         // collects top level functions, methods (interface impls), and consts types
         this._collectAllTopLevelSignatures(
             info.stmts,
@@ -570,6 +591,37 @@ export class AstCompiler extends DiagnosticEmitter
             this._runTypesPass( src, info, false );
 
         this._runValuesPass( src, info, isEntryFile );
+    }
+
+    private _consumeTopLevelUsings(
+        stmts: TopLevelStmt[],
+        topLevelScope: AstScope,
+        namespacesOnly: boolean
+    ): void
+    {
+        const ctx = AstCompilationCtx.fromScope( this.program, topLevelScope );
+        for( let i = 0; i < stmts.length; i++ )
+        {
+            const stmt = stmts[i];
+            if( stmt instanceof UsingAliasStmt )
+            {
+                if( namespacesOnly && !resolveNamespacePath( ctx, stmt.rhs ) ) continue;
+                _compileUsingAliasStmt( ctx, stmt );
+                void stmts.splice( i, 1 );
+                i--;
+            }
+            else if( stmt instanceof UsingStmt )
+            {
+                if( namespacesOnly )
+                {
+                    if( !( stmt.rhs instanceof UsingPath ) || !resolveNamespacePath( ctx, stmt.rhs ) )
+                        continue;
+                }
+                _compileUsingStmt( ctx, stmt );
+                void stmts.splice( i, 1 );
+                i--;
+            }
+        }
     }
 
     private _collectAllTopLevelSignatures(

@@ -9,10 +9,50 @@ import { ToIRTermCtx } from "./ToIRTermCtx";
 import { currentDebug } from "../../debug/DebugCollector";
 import { stampVarValue } from "../../../IR/sourceMap/irDebug";
 
+export const MAX_TIR_EXPANDED_WEIGHT = 10_000;
+
+/**
+ * O(shallow syntax size) estimate of how many IR nodes `expr.toIR()` will
+ * materialize if `expr` is substituted inline at use sites. Nested
+ * `TirLettedExpr` nodes contribute their precomputed `expandedWeight` in O(1),
+ * preventing exponential traversals on multi-use SSA DAGs.
+ */
+export function tirExpandedWeight( expr: TirExpr ): number
+{
+    if( expr instanceof TirLettedExpr ) return expr.expandedWeight;
+    const ctorName = (expr as any)?.constructor?.name;
+    if( ctorName === "TirHoistedExpr" ) return 1;
+    if( ctorName === "TirTraceExpr" && (expr as any).expr ) return tirExpandedWeight( (expr as any).expr );
+    let w = 1;
+    for( const val of Object.values( expr ) )
+    {
+        if( val === null || typeof val !== "object" ) continue;
+        if( Array.isArray( val ) )
+        {
+            for( const item of val )
+            {
+                if( item !== null && typeof item === "object" && typeof (item as any).toIR === "function" )
+                {
+                    w += tirExpandedWeight( item as TirExpr );
+                    if( w >= MAX_TIR_EXPANDED_WEIGHT ) return MAX_TIR_EXPANDED_WEIGHT;
+                }
+            }
+        }
+        else if( typeof (val as any).toIR === "function" )
+        {
+            w += tirExpandedWeight( val as TirExpr );
+            if( w >= MAX_TIR_EXPANDED_WEIGHT ) return MAX_TIR_EXPANDED_WEIGHT;
+        }
+    }
+    return w;
+}
+
 export class TirLettedExpr
     implements ITirExpr
 {
     private _creationStack: string | undefined = undefined;
+    readonly expandedWeight: number;
+
     get type(): TirType {
         return this.expr.type;
     }
@@ -29,6 +69,7 @@ export class TirLettedExpr
         readonly siteScoped: boolean = false,
         /** see `IRLettedMeta.eagerFnScope` */
         readonly eagerFnScope: boolean = false,
+        _expandedWeight?: number | undefined,
     ) {
         if(!(
             typeof varName === "string"
@@ -41,6 +82,11 @@ export class TirLettedExpr
             typeof _unsafeVarSym === "symbol"
             && _unsafeVarSym.description === varName
         ) ? _unsafeVarSym : Symbol( varName );
+
+        this.expandedWeight = _expandedWeight ?? Math.min(
+            MAX_TIR_EXPANDED_WEIGHT,
+            1 + tirExpandedWeight( expr )
+        );
     }
 
     toString(): string
@@ -61,7 +107,11 @@ export class TirLettedExpr
 
     clone(): TirExpr
     {
-        return this.cloneAtUse( this.range );
+        // Deliberately share `this.expr` (no deep clone), matching
+        // `TirHoistedExpr.clone()` and `withUseRange`: deep-cloning on every
+        // variable lookup turns a straight-line multi-use SSA chain of depth N
+        // into an O(k^N) tree and OOMs compilation.
+        return this.withUseRange( this.range.clone() );
     }
 
     /**
@@ -77,22 +127,15 @@ export class TirLettedExpr
             this._irVarSym,
             this._creationStack,
             this.siteScoped,
-            this.eagerFnScope
+            this.eagerFnScope,
+            this.expandedWeight
         );
     }
 
     /** a clone standing for one use of the variable: its IR takes the use's range */
     cloneAtUse( useRange: SourceRange ): TirLettedExpr
     {
-        return new TirLettedExpr(
-            this.varName,
-            this.expr.clone() as any,
-            useRange.clone(),
-            this._irVarSym,
-            this._creationStack,
-            this.siteScoped,
-            this.eagerFnScope
-        );
+        return this.withUseRange( useRange.clone() );
     }
     
     get isConstant(): boolean { return this.expr.isConstant; }

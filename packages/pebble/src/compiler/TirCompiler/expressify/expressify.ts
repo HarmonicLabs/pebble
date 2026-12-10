@@ -6,7 +6,7 @@ import { TirExpr } from "../../tir/expressions/TirExpr";
 import { TirFailExpr } from "../../tir/expressions/TirFailExpr";
 import { TirTraceExpr } from "../../tir/expressions/TirTraceExpr";
 import { TirFuncExpr } from "../../tir/expressions/TirFuncExpr";
-import { TirLettedExpr } from "../../tir/expressions/TirLettedExpr";
+import { TirLettedExpr, tirExpandedWeight } from "../../tir/expressions/TirLettedExpr";
 import { TirVariableAccessExpr } from "../../tir/expressions/TirVariableAccessExpr";
 import { TirAssertStmt } from "../../tir/statements/TirAssertStmt";
 import { TirAssignmentStmt } from "../../tir/statements/TirAssignmentStmt";
@@ -44,9 +44,18 @@ import { determineReassignedVariablesAndFlowInfos, determineReassignedVariablesA
 import { Identifier } from "../../../ast/nodes/common/Identifier";
 import { TirLitNamedObjExpr } from "../../tir/expressions/litteral/TirLitNamedObjExpr";
 import { TirTernaryExpr } from "../../tir/expressions/TirTernaryExpr";
+import { isTirBinaryExpr, TirLogicalAndExpr, TirLogicalOrExpr } from "../../tir/expressions/binary/TirBinaryExpr";
+import { isTirUnaryPrefixExpr } from "../../tir/expressions/unary/TirUnaryPrefixExpr";
+import { TirParentesizedExpr } from "../../tir/expressions/TirParentesizedExpr";
+import { TirTypeConversionExpr } from "../../tir/expressions/TirTypeConversionExpr";
+import { TirToDataExpr } from "../../tir/expressions/TirToDataExpr";
+import { TirIsExpr } from "../../tir/expressions/TirIsExpr";
+import { TirPropAccessExpr } from "../../tir/expressions/TirPropAccessExpr";
+import { TirLitArrExpr } from "../../tir/expressions/litteral/TirLitArrExpr";
+import { TirLitObjExpr } from "../../tir/expressions/litteral/TirLitObjExpr";
 import { expressifyIfBranch } from "./expressifyIfBranch";
 import { expressifyForStmt, loopToForStmt } from "./expressifyForStmt";
-import { loopCannotFail, loopResultIsForced } from "./loopResultIsForced";
+import { exprCannotFail, loopCannotFail, loopResultIsForced } from "./loopResultIsForced";
 import { getListTypeArg } from "../../tir/types/utils/getListTypeArg";
 import { TirElemAccessExpr } from "../../tir/expressions/TirElemAccessExpr";
 import { TirLitIntExpr } from "../../tir/expressions/litteral/TirLitIntExpr";
@@ -203,6 +212,26 @@ export function expressifyFuncBody(
             if( !stmt.initExpr ) throw new Error("simple var decl without init expr");
             const initExpr = expressifyVars( ctx, stmt.initExpr );
             stmt.initExpr = initExpr;
+
+            if(
+                !isSingleConstrStruct( stmt.type )
+                && shouldBindContinuationLet( initExpr, stmt.name, false, bodyStmts, ctx.program )
+            ) {
+                const bindName = getUniqueInternalName( stmt.name );
+                const letCtx = ctx.newChild( false );
+                letCtx.setFuncParam( bindName, stmt.type );
+                letCtx.setNewVariableName( stmt.name, bindName );
+                return wrapContinuationLet(
+                    bindName,
+                    stmt.type,
+                    initExpr,
+                    stmt.range,
+                    letCtx,
+                    bodyStmts,
+                    loopReplacements,
+                    assertions
+                );
+            }
 
             // NOTE: the init may already BE a shared letted (a decode-once
             // field extractor, `const spentOut = spent.resolved;`) — the
@@ -511,19 +540,33 @@ export function expressifyFuncBody(
             continue;
         }
         else if( stmt instanceof TirAssignmentStmt ) {
-            void expressifyVarAssignmentStmt( ctx, stmt );
+            const assignedExpr = expressifyVars( ctx, stmt.assignedExpr );
+            const originalName = stmt.varIdentifier.resolvedValue.variableInfos.name;
+            const varType = stmt.varIdentifier.resolvedValue.variableInfos.type;
 
-            // !!! IMPORTANT BUG !!!
-            // .unshift the resulting `TirSimpleVarDecl` into bodyStmts
-            // will cause the assigned expression to be re-expressified
-            // meaning that variables that depend on themselves (e.g. `x = x + 1`) will be processed twice
-            //
-            // x = (x + 1) --> const x_i = (x + 1) --> const x_i = (x_i/*x + 1*/ */ + 1) (??? BUG ???)
-            //
-            // so ultimately `x = x + 1` would be compiled as `x = x + 1 + 1`
-            //
-            // const constDecl = expressifyVarAssignmentStmt( ctx, stmt );
-            // bodyStmts.unshift( constDecl );
+            if( shouldBindContinuationLet( assignedExpr, originalName, true, bodyStmts, ctx.program ) ) {
+                const latestVarNameSSA = ctx.getVariableSSA( originalName );
+                if( !latestVarNameSSA ) {
+                    throw new Error("re-assigning constant variable '" + originalName + "'");
+                }
+                const bindName = getUniqueInternalName( originalName );
+                const letCtx = ctx.newChild( false );
+                letCtx.setFuncParam( bindName, varType );
+                letCtx.setNewVariableName( originalName, bindName );
+                return wrapContinuationLet(
+                    bindName,
+                    varType,
+                    assignedExpr,
+                    stmt.range,
+                    letCtx,
+                    bodyStmts,
+                    loopReplacements,
+                    assertions
+                );
+            }
+
+            void expressifyVarAssignmentStmt( ctx, stmt, assignedExpr );
+
             continue;
         }
         else if( stmt instanceof TirBlockStmt ) {
@@ -1259,5 +1302,177 @@ function wrapNonTerminatingFinalStmtAsCaseExpr(
         undefined, // no wildcard case
         ctx.returnType,
         stmtRange
+    );
+}
+
+/**
+ * Thresholds for materializing a straight-line SSA `const`/`let`/reassignment
+ * as an explicit continuation-let `((x) => <rest>)(rhs)` instead of a
+ * substituted `TirLettedExpr`:
+ * - Below `LET_EXPAND_THRESHOLD`, keep `TirLettedExpr` (preserves branch
+ *   sinking, CSE, comptime int folding, and loop-invariant hoisting).
+ * - Above `LET_EXPAND_THRESHOLD`, bind as continuation-let whenever `rhs` is
+ *   total or `varName` is unconditionally read before any branch.
+ * - Above `LET_OOM_THRESHOLD`, bind unconditionally to prevent exponential
+ *   O(k^N) DAG-to-tree blowup during `toIR()`.
+ */
+const LET_EXPAND_THRESHOLD = 48;
+const LET_OOM_THRESHOLD = 256;
+
+function shouldBindContinuationLet(
+    rhs: TirExpr,
+    origVarName: string,
+    isAssignment: boolean,
+    bodyStmts: readonly TirStmt[],
+    program: TypedProgram
+): boolean
+{
+    if( bodyStmts.length === 0 ) return false;
+    const weight = tirExpandedWeight( rhs );
+    if( weight <= LET_EXPAND_THRESHOLD ) return false;
+    if( weight >= LET_OOM_THRESHOLD ) return true;
+    if( exprCannotFail( rhs, program ) ) return true;
+    return readBeforeBranch( bodyStmts, origVarName, isAssignment );
+}
+
+function readBeforeBranch(
+    stmts: readonly TirStmt[],
+    varName: string,
+    isAssignment: boolean
+): boolean
+{
+    const tracked = new Set<string>([ varName ]);
+    let reachesAssigned = isAssignment;
+    const queue = stmts.slice();
+    let stmt: TirStmt | undefined;
+    while( ( stmt = queue.shift() ) !== undefined )
+    {
+        if( tracked.size === 0 ) return false;
+        if( stmt instanceof TirBlockStmt )
+        {
+            queue.unshift( ...stmt.stmts );
+            continue;
+        }
+        if( stmt instanceof TirTraceStmt ) continue;
+        if( stmt instanceof TirReturnStmt ) return stmt.value !== undefined && exprReadsAnyUncond( stmt.value, tracked );
+        if( stmt instanceof TirIfStmt ) return exprReadsAnyUncond( stmt.condition, tracked );
+        if( stmt instanceof TirMatchStmt ) return exprReadsAnyUncond( stmt.matchExpr, tracked );
+        if( stmt instanceof TirAssertStmt )
+        {
+            if( exprReadsAnyUncond( stmt.condition, tracked ) ) return true;
+            continue;
+        }
+        if( stmt instanceof TirSimpleVarDecl )
+        {
+            if( stmt.initExpr !== undefined && exprReadsAnyUncond( stmt.initExpr, tracked ) )
+            {
+                tracked.add( stmt.name );
+            }
+            else
+            {
+                tracked.delete( stmt.name );
+            }
+            continue;
+        }
+        if( stmt instanceof TirAssignmentStmt )
+        {
+            const name = stmt.varIdentifier.varName;
+            if( exprReadsAnyUncond( stmt.assignedExpr, tracked ) )
+            {
+                tracked.add( name );
+                reachesAssigned = true;
+            }
+            else
+            {
+                tracked.delete( name );
+            }
+            continue;
+        }
+        if( stmt instanceof TirContinueStmt || stmt instanceof TirBreakStmt )
+        {
+            return reachesAssigned;
+        }
+        return false;
+    }
+    return false;
+}
+
+function exprReadsAnyUncond( expr: TirExpr, names: ReadonlySet<string> ): boolean
+{
+    if( expr instanceof TirVariableAccessExpr ) return names.has( expr.varName );
+    if(
+        expr instanceof TirParentesizedExpr
+        || expr instanceof TirTypeConversionExpr
+        || expr instanceof TirToDataExpr
+    ) return exprReadsAnyUncond( expr.expr, names );
+    if( expr instanceof TirFromDataExpr ) return exprReadsAnyUncond( expr.dataExpr, names );
+    if( expr instanceof TirIsExpr ) return exprReadsAnyUncond( expr.instanceExpr, names );
+    if( expr instanceof TirPropAccessExpr ) return exprReadsAnyUncond( expr.object, names );
+    if( expr instanceof TirElemAccessExpr ) return exprReadsAnyUncond( expr.arrLikeExpr, names ) || exprReadsAnyUncond( expr.indexExpr, names );
+    if( expr instanceof TirLogicalAndExpr || expr instanceof TirLogicalOrExpr ) return exprReadsAnyUncond( expr.left, names );
+    if( isTirBinaryExpr( expr ) ) return exprReadsAnyUncond( expr.left, names ) || exprReadsAnyUncond( expr.right, names );
+    if( isTirUnaryPrefixExpr( expr ) ) return exprReadsAnyUncond( expr.operand, names );
+    if( expr instanceof TirTernaryExpr )
+    {
+        return exprReadsAnyUncond( expr.condition, names )
+            || ( exprReadsAnyUncond( expr.ifTrue, names ) && exprReadsAnyUncond( expr.ifFalse, names ) );
+    }
+    if( expr instanceof TirCallExpr )
+    {
+        return exprReadsAnyUncond( expr.func, names )
+            || expr.args.some( a => exprReadsAnyUncond( a, names ) );
+    }
+    if( expr instanceof TirLitObjExpr || expr instanceof TirLitNamedObjExpr )
+    {
+        return expr.values.some( v => exprReadsAnyUncond( v, names ) );
+    }
+    if( expr instanceof TirLitArrExpr )
+    {
+        return expr.elems.some( e => exprReadsAnyUncond( e, names ) );
+    }
+    return false;
+}
+
+function wrapContinuationLet(
+    bindName: string,
+    bindType: TirType,
+    rhs: TirExpr,
+    range: SourceRange,
+    letCtx: ExpressifyCtx,
+    bodyStmts: TirStmt[],
+    loopReplacements: LoopReplacements | undefined,
+    assertions: TirAssertStmt[]
+): TirExpr
+{
+    const param = new TirSimpleVarDecl(
+        bindName,
+        bindType,
+        undefined,
+        true,
+        range
+    );
+    const bodyExpr = expressifyFuncBody(
+        letCtx,
+        bodyStmts,
+        loopReplacements
+    );
+    const fn = new TirFuncExpr(
+        "",
+        [ param ],
+        letCtx.returnType,
+        new TirBlockStmt(
+            [ new TirReturnStmt( bodyExpr, range ) ],
+            range
+        ),
+        range
+    );
+    return TirAssertAndContinueExpr.fromStmtsAndContinuation(
+        assertions,
+        new TirCallExpr(
+            fn,
+            [ rhs ],
+            letCtx.returnType,
+            range
+        )
     );
 }

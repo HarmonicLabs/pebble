@@ -129,4 +129,17 @@ function main( g1a: bytes, g2a: bytes, g1b: bytes, g2b: bytes ): boolean {
         const compiler = await compileSrc( src );
         expect( compiler.diagnostics ).toEqual( [] );
     });
+
+    test("top-level `using { ... } = std.builtins;` works across consts and functions", async () => {
+        const src = `
+using { andByteString, replicateByte } = std.builtins;
+
+const MASK: bytes = replicateByte( 4, 255 );
+
+function main( b: bytes ): bytes {
+    return andByteString( false, MASK, b );
+}`;
+        const compiler = await compileSrc( src );
+        expect( compiler.diagnostics ).toEqual( [] );
+    });
 });

@@ -137,6 +137,7 @@ export class TirFuncExpr
     isRecursive(): boolean
     {
         if( this._isLoop || this._isRecursive ) return true;
+        if( this.name === "" ) return false;
         this._defineDeps();
         this._isRecursive = this._deps!.includes( this.name );
         return this._isRecursive;

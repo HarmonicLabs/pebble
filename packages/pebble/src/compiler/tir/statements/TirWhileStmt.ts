@@ -1,4 +1,5 @@
 import { SourceRange } from "../../../ast/Source/SourceRange";
+import { mergeSortedStrArrInplace } from "../../../utils/array/mergeSortedStrArrInplace";
 import { TirExpr } from "../expressions/TirExpr";
 import { ITirStmt, TirStmt } from "./TirStmt";
 
@@ -39,11 +40,8 @@ export class TirWhileStmt
     
     deps(): string[]
     {
-        return [
-            ...new Set(
-                this.condition.deps()
-                .concat(this.body.deps())
-            )
-        ];
+        const deps = this.condition.deps().slice().sort();
+        mergeSortedStrArrInplace( deps, this.body.deps().slice().sort() );
+        return deps;
     }
 }

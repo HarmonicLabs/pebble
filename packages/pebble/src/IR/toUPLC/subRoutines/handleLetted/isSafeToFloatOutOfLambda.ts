@@ -33,6 +33,15 @@ const TOTAL_NATIVE_TAGS: ReadonlySet<number> = new Set<number>([
     IRNativeTag.equalsByteString,
     IRNativeTag.lessThanByteString,
     IRNativeTag.lessThanEqualsByteString,
+    IRNativeTag.andByteString,
+    IRNativeTag.orByteString,
+    IRNativeTag.xorByteString,
+    IRNativeTag.complementByteString,
+    IRNativeTag.shiftByteString,
+    IRNativeTag.rotateByteString,
+    IRNativeTag.countSetBits,
+    IRNativeTag.findFirstSetBit,
+    IRNativeTag.byteStringToInteger,
     IRNativeTag.sha2_256,
     IRNativeTag.sha3_256,
     IRNativeTag.blake2b_256,
@@ -59,6 +68,18 @@ const TOTAL_NATIVE_TAGS: ReadonlySet<number> = new Set<number>([
     IRNativeTag.mkNilData,
     IRNativeTag.mkNilPairData,
 ].filter( t => typeof t === "number" ));
+
+/** Arities of non-total monomorphic builtins whose under-saturated applications are pure values */
+const PARTIAL_NATIVE_ARITY: ReadonlyMap<number, number> = new Map<number, number>([
+    [ IRNativeTag.consByteString, 2 ],
+    [ IRNativeTag.indexByteString, 2 ],
+    [ IRNativeTag.integerToByteString, 3 ],
+    [ IRNativeTag.replicateByte, 2 ],
+    [ IRNativeTag.divideInteger, 2 ],
+    [ IRNativeTag.quotientInteger, 2 ],
+    [ IRNativeTag.remainderInteger, 2 ],
+    [ IRNativeTag.modInteger, 2 ],
+]);
 
 /** hash-grade work: floating one of these out of a per-element closure is a real win */
 const EXPENSIVE_NATIVE_TAGS: ReadonlySet<number> = new Set<number>([
@@ -224,6 +245,13 @@ export function isSafeToEagerlyEvaluate( term: IRTerm ): boolean {
                             n !== undefined && n >= BigInt(0) && n <= BigInt(8192)
                             && w !== undefined && w >= BigInt(0) && w <= BigInt(255)
                         ) continue; // args are consts + total arithmetic by construction
+                    }
+                    // An under-saturated application of any builtin only constructs
+                    // a partial-application value; the builtin itself does not run yet.
+                    const partialArity = PARTIAL_NATIVE_ARITY.get( hInner.tag );
+                    if( typeof partialArity === "number" && args.length < partialArity ) {
+                        stack.push( ...args );
+                        continue;
                     }
                     return false;
                 }

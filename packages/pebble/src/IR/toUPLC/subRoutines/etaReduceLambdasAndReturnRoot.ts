@@ -1,7 +1,10 @@
 import { IRApp } from "../../IRNodes/IRApp";
+import { IRCase } from "../../IRNodes/IRCase";
 import { IRConst } from "../../IRNodes/IRConst";
+import { IRConstr } from "../../IRNodes/IRConstr";
 import { IRFunc } from "../../IRNodes/IRFunc";
 import { IRHoisted } from "../../IRNodes/IRHoisted";
+import { IRLetted } from "../../IRNodes/IRLetted";
 import { IRNative } from "../../IRNodes/IRNative";
 import { IRNativeTag } from "../../IRNodes/IRNative/IRNativeTag";
 import { IRVar } from "../../IRNodes/IRVar";
@@ -32,8 +35,9 @@ import type { IRTracePoint } from "../../IRNodes/BaseIRMetadata";
  * BUILT instead of on every call, so both are restricted to terms whose
  * eager evaluation is free of effects and cheap:
  * - a variable, a constant, a hoisted value;
- * - an UNDER-saturated application of a whitelisted pure builtin to such
- *   values (a partial application is a value — nothing runs).
+ * - an UNDER-saturated application of a whitelisted pure builtin (or a
+ *   let-bound variable statically known to be an under-saturated pure builtin)
+ *   to such values (a partial application is a value — nothing runs).
  */
 export function etaReduceLambdasAndReturnRoot( term: IRTerm ): IRTerm
 {
@@ -41,37 +45,48 @@ export function etaReduceLambdasAndReturnRoot( term: IRTerm ): IRTerm
     while( changed )
     {
         changed = false;
+        const knownArities = collectKnownPureArities( term );
         iterTree( term, ( node ) => {
-            if( !( node instanceof IRFunc ) || node.params.length !== 1 ) return undefined;
+            if( !( node instanceof IRFunc ) || node.params.length === 0 ) return undefined;
             if( node.parent === undefined ) return undefined; // keep the root shape
-            const param = node.params[0];
+            const lastIdx = node.params.length - 1;
+            const param = node.params[ lastIdx ];
             const body = node.body;
 
             if( !( body instanceof IRApp ) ) return undefined;
 
-            // 1. `\x -> f x` ⟶ `f`
+            // 1. `\... x -> f x` ⟶ `\... -> f` (or `f` if single param), when `x` not free in `f`
+            //    and `f` is an eager-safe value (under-saturated builtin, var, const, hoisted).
             if(
                 body.arg instanceof IRVar
                 && body.arg.name === param
-                && isEagerSafeValue( body.fn )
+                && isEagerSafeValue( body.fn, knownArities )
                 && !referencesVar( body.fn, param )
             )
             {
-                const reduced = body.fn;
+                const reduced = node.params.length === 1
+                    ? body.fn
+                    : new IRFunc( node.params.slice( 0, lastIdx ), body.fn );
                 _modifyChildFromTo( node.parent, node, reduced );
-                movePerCallTraces( [ body ], reduced, param );
+                movePerCallTraces( [ body ], body.fn, param );
                 changed = true;
                 return true;
             }
 
-            // 2. `\x -> op x captured` ⟶ `op captured` (commutative op)
+            // 2. `\x -> op x captured` ⟶ `op captured` (commutative op).
+            //    Skip immediate let-redexes `(\x -> op x captured) rhs` when `rhs` is a
+            //    non-constant expression: swapping `x` and `captured` reverses evaluation
+            //    order once `captured` is inlined, and `inlineSingleUseLetBindings`
+            //    eliminates the redex directly in source order.
             if(
-                body.fn instanceof IRApp
+                node.params.length === 1
+                && !( node.parent instanceof IRApp && node.parent.fn === node && !( node.parent.arg instanceof IRConst ) )
+                && body.fn instanceof IRApp
                 && body.fn.fn instanceof IRNative
                 && commutativeBinaryNatives.has( body.fn.fn.tag )
                 && body.fn.arg instanceof IRVar
                 && body.fn.arg.name === param
-                && isEagerSafeValue( body.arg )
+                && isEagerSafeValue( body.arg, knownArities )
                 && !referencesVar( body.arg, param )
             )
             {
@@ -127,20 +142,152 @@ const pureNativeArity: ReadonlyMap<IRNativeTag, number> = new Map<IRNativeTag, n
     [ IRNativeTag.addInteger, 2 ],
     [ IRNativeTag.subtractInteger, 2 ],
     [ IRNativeTag.multiplyInteger, 2 ],
+    [ IRNativeTag.divideInteger, 2 ],
+    [ IRNativeTag.quotientInteger, 2 ],
+    [ IRNativeTag.remainderInteger, 2 ],
+    [ IRNativeTag.modInteger, 2 ],
     [ IRNativeTag.equalsInteger, 2 ],
     [ IRNativeTag.lessThanInteger, 2 ],
     [ IRNativeTag.lessThanEqualInteger, 2 ],
     [ IRNativeTag.appendByteString, 2 ],
+    [ IRNativeTag.consByteString, 2 ],
+    [ IRNativeTag.sliceByteString, 3 ],
+    [ IRNativeTag.lengthOfByteString, 1 ],
+    [ IRNativeTag.indexByteString, 2 ],
     [ IRNativeTag.equalsByteString, 2 ],
     [ IRNativeTag.lessThanByteString, 2 ],
     [ IRNativeTag.lessThanEqualsByteString, 2 ],
+    [ IRNativeTag.andByteString, 3 ],
+    [ IRNativeTag.orByteString, 3 ],
+    [ IRNativeTag.xorByteString, 3 ],
+    [ IRNativeTag.complementByteString, 1 ],
+    [ IRNativeTag.readBit, 2 ],
+    [ IRNativeTag.writeBits, 3 ],
+    [ IRNativeTag.replicateByte, 2 ],
+    [ IRNativeTag.shiftByteString, 2 ],
+    [ IRNativeTag.rotateByteString, 2 ],
+    [ IRNativeTag.countSetBits, 1 ],
+    [ IRNativeTag.findFirstSetBit, 1 ],
+    [ IRNativeTag.integerToByteString, 3 ],
+    [ IRNativeTag.byteStringToInteger, 2 ],
+    [ IRNativeTag.expModInteger, 3 ],
     [ IRNativeTag.appendString, 2 ],
     [ IRNativeTag.equalsString, 2 ],
     [ IRNativeTag.equalsData, 2 ],
+    [ IRNativeTag.unBData, 1 ],
+    [ IRNativeTag.bData, 1 ],
+    [ IRNativeTag.unIData, 1 ],
+    [ IRNativeTag.iData, 1 ],
 ]);
 
+/**
+ * Collect let-bound variables whose RHS is statically known to be an
+ * under-saturated pure builtin application, recording their remaining arity.
+ * Any symbol bound in more than one place (e.g. cloned IR) is excluded.
+ */
+function collectKnownPureArities( root: IRTerm ): Map<symbol, number>
+{
+    const seen = new Set<symbol>();
+    const ambiguous = new Set<symbol>();
+    const bindings: Array<[ symbol, IRTerm ]> = [];
+
+    const recordParam = ( sym: symbol, rhs?: IRTerm ) => {
+        if( seen.has( sym ) ) { ambiguous.add( sym ); return; }
+        seen.add( sym );
+        if( rhs ) bindings.push([ sym, rhs ]);
+    };
+
+    iterTree( root, ( node ) => {
+        if( !( node instanceof IRFunc ) || node.params.length === 0 ) return undefined;
+
+        const p = node.parent;
+        if(
+            p instanceof IRCase
+            && p.constrTerm instanceof IRConstr
+            && p.continuations.length === 1
+            && p.continuations[0] === node
+            && node.params.length === p.constrTerm.fields.length
+        )
+        {
+            for( let i = 0; i < node.params.length; i++ )
+            {
+                recordParam( node.params[i], p.constrTerm.fields[i] );
+            }
+            return undefined;
+        }
+
+        // Collect immediate arguments applied to this IRFunc via an enclosing IRApp spine
+        // (covers both 1-param let-bindings and multi-param hoisted/packed bindings).
+        const args: IRTerm[] = [];
+        let cur: IRTerm = node;
+        while(
+            args.length < node.params.length
+            && cur.parent instanceof IRApp
+            && cur.parent.fn === cur
+        )
+        {
+            args.push( cur.parent.arg );
+            cur = cur.parent;
+        }
+        for( let i = 0; i < node.params.length; i++ )
+        {
+            recordParam( node.params[i], i < args.length ? args[i] : undefined );
+        }
+        return undefined;
+    });
+
+    const known = new Map<symbol, number>();
+    let progress = true;
+    while( progress )
+    {
+        progress = false;
+        for( const [ sym, rhs ] of bindings )
+        {
+            if( ambiguous.has( sym ) || known.has( sym ) ) continue;
+            const rem = remainingPureArity( rhs, known );
+            if( rem > 0 )
+            {
+                known.set( sym, rem );
+                progress = true;
+            }
+        }
+    }
+    return known;
+}
+
+function remainingPureArity( t: IRTerm, knownArities: ReadonlyMap<symbol, number> ): number
+{
+    let nArgs = 0;
+    let head: IRTerm = t;
+    while( head instanceof IRHoisted || head instanceof IRLetted )
+    {
+        head = head instanceof IRHoisted ? head.hoisted : head.value;
+    }
+    while( head instanceof IRApp )
+    {
+        if( !isEagerSafeValue( head.arg, knownArities ) ) return 0;
+        nArgs++;
+        head = head.fn;
+        while( head instanceof IRHoisted || head instanceof IRLetted )
+        {
+            head = head instanceof IRHoisted ? head.hoisted : head.value;
+        }
+    }
+    if( head instanceof IRNative )
+    {
+        const arity = pureNativeArity.get( head.tag );
+        return typeof arity === "number" && nArgs < arity ? arity - nArgs : 0;
+    }
+    if( head instanceof IRVar )
+    {
+        const arity = knownArities.get( head.name );
+        return typeof arity === "number" && nArgs < arity ? arity - nArgs : 0;
+    }
+    return 0;
+}
+
 /** value-position terms whose eager evaluation cannot run user code */
-function isEagerSafeValue( t: IRTerm ): boolean
+function isEagerSafeValue( t: IRTerm, knownArities: ReadonlyMap<symbol, number> ): boolean
 {
     if(
         t instanceof IRVar
@@ -148,18 +295,12 @@ function isEagerSafeValue( t: IRTerm ): boolean
         || t instanceof IRHoisted
     ) return true;
 
-    // under-saturated application of a whitelisted pure builtin
-    let nArgs = 0;
-    let head: IRTerm = t;
-    while( head instanceof IRApp )
+    if( t instanceof IRLetted )
     {
-        if( !isEagerSafeValue( head.arg ) ) return false;
-        nArgs++;
-        head = head.fn;
+        return isEagerSafeValue( t.value, knownArities );
     }
-    if( !( head instanceof IRNative ) ) return false;
-    const arity = pureNativeArity.get( head.tag );
-    return typeof arity === "number" && nArgs < arity;
+
+    return remainingPureArity( t, knownArities ) > 0;
 }
 
 function referencesVar( t: IRTerm, sym: symbol ): boolean

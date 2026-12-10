@@ -18,6 +18,7 @@ import { CompilerOptions, completeCompilerOptions, defaultOptions } from "./Comp
 import { replaceHoistedWithLetted } from "./subRoutines/replaceHoistedWithLetted";
 import { IRApp, IRCase, IRConstr, IRFunc, IRNative, IRVar } from "../IRNodes";
 import { replaceForcedNativesWithHoisted } from "./subRoutines/replaceForcedNativesWithHoisted";
+import { hoistPartialBuiltins } from "./subRoutines/hoistPartialBuiltins";
 import { performUplcOptimizationsAndReturnRoot } from "./subRoutines/performUplcOptimizationsAndReturnRoot/performUplcOptimizationsAndReturnRoot";
 import { etaReduceLambdasAndReturnRoot } from "./subRoutines/etaReduceLambdasAndReturnRoot";
 import { rewriteNativesAppliedToConstantsAndReturnRoot } from "./subRoutines/rewriteNativesAppliedToConstantsAndReturnRoot";
@@ -239,11 +240,13 @@ export function compileIRToUPLC(
 
     // hoist `(force (builtin ifThenElse))` or `(force (force (builtin fstPair)))` etc
     replaceForcedNativesWithHoisted( term );
+    dbgClosed( term, "replaceForcedNativesWithHoisted" );
 
     // debugAsserts && _debug_assertions( term );
 
     if( options.delayHoists ) replaceHoistedWithLetted( term );
     else replaceClosedLettedWithHoisted( term );
+    dbgClosed( term, "replaceHoistedWithLetted" );
 
     // debugAsserts && _debug_assertions( term );
 
@@ -304,6 +307,18 @@ export function compileIRToUPLC(
     term = eliminateDataRoundTripsAndReturnRoot( term );
     dbgClosed( term, "eliminateDataRoundTripsAndReturnRoot" );
 
+    // Hoist closed & loop-invariant partial applications of pure builtins
+    // (e.g. `sliceByteString 48 8`, `andByteString False MASK`, `xorByteString False`)
+    // on the now-compact drained IR tree, then place the newly introduced bindings.
+    if( hoistPartialBuiltins( term ) )
+    {
+        dbgClosed( term, "hoistPartialBuiltins" );
+        if( options.delayHoists ) replaceHoistedWithLetted( term );
+        term = handleLettedAndReturnRoot( term );
+        term = handleHoistedAndReturnRoot( term );
+        dbgClosed( term, "hoistPartialBuiltins:drain" );
+    }
+
     // debugAsserts && _debug_assertions( term );
 
     ///////////////////////////////////////////////////////////////////////////////
@@ -356,6 +371,14 @@ export function compileIRToUPLC(
 
     term = removeUnusedVarsAndReturnRoot( term );
     dbgClosed( term, "removeUnusedVarsAndReturnRoot" );
+
+    // Second eta-reduction pass AFTER letted/hoisted resolution: masks and
+    // derived constants that were opaque `IRLetted` expressions at the early
+    // pass are now bound `IRVar`s, so wrappers like `(x) => andByteString(false, mask, x)`
+    // reduce to bare partial applications `andByteString False mask` before
+    // single-use inlining and `case`-`constr` packing.
+    term = etaReduceLambdasAndReturnRoot( term );
+    dbgClosed( term, "etaReduceLambdasAndReturnRoot" );
 
     // After `handleLettedAndReturnRoot` lowers `IRLetted` into the
     // `IRApp(IRFunc([p], body), value)` shape, this is the first point

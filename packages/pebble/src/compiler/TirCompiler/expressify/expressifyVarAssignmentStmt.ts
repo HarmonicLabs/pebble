@@ -1,4 +1,5 @@
 import { getUniqueInternalName } from "../../internalVar";
+import { TirExpr } from "../../tir/expressions/TirExpr";
 import { TirLettedExpr } from "../../tir/expressions/TirLettedExpr";
 import { TirAssignmentStmt } from "../../tir/statements/TirAssignmentStmt";
 import { TirSimpleVarDecl } from "../../tir/statements/TirVarDecl/TirSimpleVarDecl";
@@ -8,7 +9,8 @@ import { expressifyVars } from "./expressifyVars";
 
 export function expressifyVarAssignmentStmt(
     ctx: ExpressifyCtx,
-    stmt: TirAssignmentStmt
+    stmt: TirAssignmentStmt,
+    preExpressifiedExpr?: TirExpr
 ): void
 {
     // since we no longer return a new TirSimpleVarDecl,
@@ -16,7 +18,7 @@ export function expressifyVarAssignmentStmt(
     // 
     // !!! IMPORTANT !!! we MUST NOT do it if we instead returned a new TirSimpleVarDecl,
     // otherwise it would be re-processed, casing bugs
-    const assignedExpr = expressifyVars( ctx, stmt.assignedExpr );
+    const assignedExpr = preExpressifiedExpr ?? expressifyVars( ctx, stmt.assignedExpr );
 
     const originalName = stmt.varIdentifier.resolvedValue.variableInfos.name;
     const latestVarNameSSA = ctx.getVariableSSA( originalName );

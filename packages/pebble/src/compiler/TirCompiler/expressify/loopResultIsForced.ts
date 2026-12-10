@@ -13,8 +13,10 @@ import { TirElemAccessExpr } from "../../tir/expressions/TirElemAccessExpr";
 import { TirExpr } from "../../tir/expressions/TirExpr";
 import { TirFromDataExpr } from "../../tir/expressions/TirFromDataExpr";
 import { TirFuncExpr } from "../../tir/expressions/TirFuncExpr";
+import { TirHoistedExpr } from "../../tir/expressions/TirHoistedExpr";
 import { TirInlineClosedIR } from "../../tir/expressions/TirInlineClosedIR";
 import { TirIsExpr } from "../../tir/expressions/TirIsExpr";
+import { TirLettedExpr } from "../../tir/expressions/TirLettedExpr";
 import { TirNativeFunc } from "../../tir/expressions/TirNativeFunc";
 import { TirParentesizedExpr } from "../../tir/expressions/TirParentesizedExpr";
 import { TirPropAccessExpr } from "../../tir/expressions/TirPropAccessExpr";
@@ -576,6 +578,15 @@ const TOTAL_BUILTINS: ReadonlySet<IRNativeTag> = new Set([
     IRNativeTag.equalsByteString,
     IRNativeTag.lessThanByteString,
     IRNativeTag.lessThanEqualsByteString,
+    IRNativeTag.andByteString,
+    IRNativeTag.orByteString,
+    IRNativeTag.xorByteString,
+    IRNativeTag.complementByteString,
+    IRNativeTag.shiftByteString,
+    IRNativeTag.rotateByteString,
+    IRNativeTag.countSetBits,
+    IRNativeTag.findFirstSetBit,
+    IRNativeTag.byteStringToInteger,
     IRNativeTag.sha2_256,
     IRNativeTag.sha3_256,
     IRNativeTag.blake2b_256,
@@ -592,9 +603,20 @@ const TOTAL_BUILTINS: ReadonlySet<IRNativeTag> = new Set([
     IRNativeTag.serialiseData,
 ]);
 
-function exprCannotFail( expr: TirExpr, program: TypedProgram ): boolean
+export function exprCannotFail( expr: TirExpr, program: TypedProgram, _seen: Set<TirExpr> = new Set() ): boolean
 {
-    const total = ( e: TirExpr ) => exprCannotFail( e, program );
+    if( _seen.has( expr ) ) return true;
+    const total = ( e: TirExpr ) => exprCannotFail( e, program, _seen );
+    if( expr instanceof TirLettedExpr )
+    {
+        _seen.add( expr );
+        return total( expr.expr );
+    }
+    if( expr instanceof TirHoistedExpr )
+    {
+        _seen.add( expr );
+        return total( expr.expr );
+    }
     if(
         expr instanceof TirVariableAccessExpr
         || expr instanceof TirLitIntExpr
@@ -603,6 +625,7 @@ function exprCannotFail( expr: TirExpr, program: TypedProgram ): boolean
         || expr instanceof TirLitHexBytesExpr
         || expr instanceof TirLitStrExpr
         || expr instanceof TirLitVoidExpr
+        || expr instanceof TirFuncExpr
     ) return true;
     if( expr instanceof TirLitArrExpr ) return expr.elems.every( total );
     if( expr instanceof TirParentesizedExpr ) return total( expr.expr );

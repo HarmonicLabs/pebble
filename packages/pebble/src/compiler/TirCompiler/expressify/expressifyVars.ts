@@ -260,8 +260,9 @@ export function expressifyVars(
     }
 
     if( expr instanceof TirLettedExpr ) {
-        const modifiedExpr = expressifyVars( ctx, expr.expr );
-        expr.expr = modifiedExpr;
+        // A TirLettedExpr's body was already expressified in its defining scope;
+        // re-expressifying it in a later scope where mutable variables have been
+        // reassigned corrupts lexical binding and can introduce cycles into shared exprs.
         return expr;
     }
 
@@ -816,6 +817,17 @@ function expressifyMethodCall(
                 methodCall.type,
                 SourceRange.join( methodIdentifierProp.range, methodCall.range.atEnd() )
             );
+        }
+
+        // Calling a function-valued struct field (`s.fn(x)`): resolve the
+        // property access as the callee instead of treating it as a method.
+        if(
+            objectType.constructors.length === 1
+            && objectType.constructors[0].fields.some( f => f.name === methodName )
+        ) {
+            methodPropAccess.object = objectExpr;
+            methodCall.func = expressifyPropAccess( ctx, methodPropAccess );
+            return methodCall;
         }
         // No user impl — fall through to the generic `.show()` fallback at the
         // end of expressifyMethodCall (which auto-derives via _showIR for

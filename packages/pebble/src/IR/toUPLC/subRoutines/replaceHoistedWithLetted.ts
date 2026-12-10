@@ -12,30 +12,44 @@ import { sanifyTree } from "./sanifyTree";
 
 export function replaceHoistedWithLetted( term: IRTerm ): void
 {
-    // children first
+    if( term instanceof IRHoisted )
+    {
+        const parent = term.parent!;
+        if( !parent ) throw new Error("hoisted node has no parent");
+
+        // per-compilation cache: maps a hoisted term's content hash to the
+        // letted node it lowers to, so repeated occurrences share one binder
+        // without re-traversing already-converted subtrees.
+        const hoistedCache = currentCompilationCtx().hoistedCache as Map<IRHash, WeakRef<IRLetted>>;
+        const origHash = term.hash;
+        const origCached = hoistedCache.get( origHash )?.deref();
+        if( origCached && ( !term.meta.forceHoist || origCached.meta.forceHoist ) )
+        {
+            _modifyChildFromTo( parent, term, origCached.clone() );
+            return;
+        }
+
+        replaceHoistedWithLetted( term.hoisted );
+
+        const postHash = term.hash;
+        const postCached = hoistedCache.get( postHash )?.deref();
+        const letted = (
+            postCached ??
+            new IRLetted(
+                term.name,
+                term.hoisted,
+                { isClosed: true, forceHoist: Boolean( term.meta.forceHoist ) }
+            )
+        ).clone();
+        if( !postCached )
+        {
+            hoistedCache.set( postHash, new WeakRef( letted ) );
+            hoistedCache.set( origHash, new WeakRef( letted ) );
+        }
+        _modifyChildFromTo( parent, term, letted );
+        return;
+    }
+
     const children = term.children();
     for( const c of children ) replaceHoistedWithLetted( c );
-
-    // then check if hoisted
-    if(!( term instanceof IRHoisted )) return;
-
-    const parent = term.parent!;
-    if( !parent ) throw new Error("hoisted node has no parent");
-
-    // per-compilation cache: maps a hoisted term's content hash to the
-    // letted node it lowers to, so repeated occurrences share one binder.
-    const hoistedCache = currentCompilationCtx().hoistedCache as Map<IRHash, WeakRef<IRLetted>>;
-    const cached = hoistedCache.get( term.hash )?.deref();
-    const letted = (
-        cached ??
-        new IRLetted(
-            term.name,
-            term.hoisted,
-            { isClosed: true }
-        )
-    ).clone();
-    if( !cached ) hoistedCache.set( term.hash, new WeakRef( letted ) );
-
-    // replace hoisted with letted
-    _modifyChildFromTo( parent, term, letted );
 }

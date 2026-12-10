@@ -7,7 +7,9 @@ import { TirValueT } from "../../types/TirNativeType/native/value";
 import { getUnaliased } from "../../types/utils/getUnaliased";
 import { ToIRTermCtx } from "../ToIRTermCtx";
 import { _ir_apps } from "../../../../IR/IRNodes/IRApp";
+import { IRConst } from "../../../../IR/IRNodes/IRConst";
 import { IRNative } from "../../../../IR/IRNodes/IRNative";
+import { TirLitIntExpr } from "../litteral/TirLitIntExpr";
 import type { IRTerm } from "../../../../IR/IRTerm";
 
 export class TirUnaryMinus
@@ -46,6 +48,9 @@ export class TirUnaryMinus
 
     toIR( ctx: ToIRTermCtx ): IRTerm
     {
+        if( this.operand instanceof TirLitIntExpr ) {
+            return IRConst.int( -this.operand.integer );
+        }
         const operandTy = getUnaliased( this.operand.type );
         return _ir_apps(
             operandTy instanceof TirValueT ? IRNative._negateValue : IRNative._negateInt,
