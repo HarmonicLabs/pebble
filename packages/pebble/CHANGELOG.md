@@ -4,7 +4,14 @@ All notable changes to the **pebble compiler** (`@harmoniclabs/pebble`) are docu
 
 ## v0.6.4
 
-Additional IR and UPLC optimization passes (`opt/pebble-v3-uplc` branch).
+Streaming execution-budget and script-size profiler (`pebble profile`) plus additional IR and UPLC optimization passes (`opt/pebble-v3-uplc` branch).
+
+### Tooling
+
+- **Streaming execution-budget and script-size profiler (`pebble profile`, `Compiler.profileTest`, `Compiler.profileScript`).**
+  Added low-memory streaming CPU/memory execution profiling, script-size breakdown, source
+  coverage, fee/economics estimates, optimization hints, JSON export, and baseline `--diff`
+  comparisons for both test runs (`--test`) and replayed saved evaluations (`--eval`).
 
 ### Optimizations
 
