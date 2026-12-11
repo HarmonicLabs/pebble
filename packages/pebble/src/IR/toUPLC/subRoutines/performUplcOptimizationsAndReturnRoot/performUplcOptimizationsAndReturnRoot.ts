@@ -20,6 +20,53 @@ import { inheritRange } from "../../../sourceMap/irRanges";
 import { substituteInTracePoints } from "../../../sourceMap/irTraces";
 import { getUnboundedVars } from "../handleLetted/groupByScope";
 import { prettyIRInline } from "../../../utils";
+import { hasTracePoints, subtreeHasTracePoints } from "../../_internal/builtinInfo";
+
+/**
+ * Lightweight pass that converts any remaining saturated/multi-arg calls of
+ * 3 or more arguments (`(((f a1) a2) a3) ...` where `f` is not an `IRFunc`)
+ * into `case (constr 0 a1 a2 a3 ...) [f]`, without disturbing binder ordering.
+ */
+export function groupMultiArgCallsAndReturnRoot( root: IRTerm ): IRTerm
+{
+    const stack: IRTerm[] = [ root ];
+    let t: IRTerm;
+
+    while( t = stack.pop()! )
+    {
+        if( t instanceof IRApp && !( t.fn instanceof IRFunc ) )
+        {
+            const appTerms = getApplicationTerms( t );
+            if( appTerms && !( appTerms.func instanceof IRFunc ) && appTerms.args.length >= 3 )
+            {
+                const { func, args } = appTerms;
+                let hasTrace = false;
+                let cur: IRTerm = t;
+                while( cur instanceof IRApp && cur !== func )
+                {
+                    if( hasTracePoints( cur ) ) { hasTrace = true; break; }
+                    cur = cur.fn;
+                }
+                if( !hasTrace )
+                {
+                    const newTerm = new IRCase(
+                        new IRConstr( 0, args ),
+                        [ func ]
+                    );
+                    if( t === root ) root = newTerm;
+                    else if( t.parent ) _modifyChildFromTo( t.parent, t, newTerm );
+                    else continue;
+
+                    stack.push( ...args, func );
+                    continue;
+                }
+            }
+        }
+        stack.push( ...t.children() );
+    }
+
+    return root;
+}
 
 // type StackEntry = [ term: IRTerm, dbn: number ];
 type StackEntry = IRTerm;
@@ -204,16 +251,27 @@ function groupIndependentApplications( root: IRTerm ): { newRoot: IRTerm | undef
         const unbound = getUnboundedVars( arg, globalUnbound );
 
         let highestIdx: number = -1;
-        for( let j = groups.length - 1; j >= 0; j-- )
+        // Preserve evaluation order for arguments containing traces or `error`
+        const mustStayOrdered = subtreeHasTracePoints( arg ) || containsErrorNode( arg );
+        if( mustStayOrdered )
         {
-            const group = groups[j];
-            if(
-                group.some( sym =>
-                    unbound.has( sym )
-                )
-            ) {
-                highestIdx = j;
-                break;
+            highestIdx = groups.length - 1;
+        }
+        else
+        {
+            for( let j = groups.length - 1; j >= 0; j-- )
+            {
+                const group = groups[j];
+                if(
+                    group.some( sym =>
+                        unbound.has( sym )
+                        || subtreeHasTracePoints( paramToArg[sym] )
+                        || containsErrorNode( paramToArg[sym] )
+                    )
+                ) {
+                    highestIdx = j;
+                    break;
+                }
             }
         }
         if( highestIdx === groups.length - 1 ) {
@@ -234,11 +292,10 @@ function groupIndependentApplications( root: IRTerm ): { newRoot: IRTerm | undef
 
     let nextBody = func.body;
     if( finalArgs.length > 0 ) {
-        if( finalArgs.length === 1 ) {
-            nextBody = new IRApp(
-                nextBody,
-                finalArgs[0]
-            );
+        if( finalArgs.length <= 2 ) {
+            for( const a of finalArgs ) {
+                nextBody = new IRApp( nextBody, a );
+            }
         }
         else {
             nextBody = new IRCase(
@@ -251,13 +308,18 @@ function groupIndependentApplications( root: IRTerm ): { newRoot: IRTerm | undef
     for( let i = groups.length - 1; i >= 0; i-- )
     {
         const group = groups[i];
-        if( group.length === 1 ) {
-            newTerm = new IRApp(
-                new IRFunc( group, newTerm ),
-                paramToArg[ group[0] ]
-            );
+        if( group.length <= 0 ) continue;
+        // For 1 or 2 bindings, nested `App(Lam)` takes the exact same number of
+        // CEK steps (2 or 4) as `Case(Constr 0)` while saving ~13 flat bits for k=2.
+        // Only use `Case(Constr 0)` for k >= 3 (k + 2 steps vs 2k steps).
+        if( group.length <= 2 ) {
+            for( let k = group.length - 1; k >= 0; k-- ) {
+                newTerm = new IRApp(
+                    new IRFunc( [ group[k] ], newTerm ),
+                    paramToArg[ group[k] ]
+                );
+            }
         }
-        else if( group.length <= 0 ) continue;
         else {
             newTerm = new IRCase(
                 new IRConstr( 0, group.map( p => paramToArg[p] ) ),
@@ -274,4 +336,16 @@ function groupIndependentApplications( root: IRTerm ): { newRoot: IRTerm | undef
         args: sortedArgs,
         nextBody
     };
+}
+
+function containsErrorNode( root: IRTerm ): boolean
+{
+    const stack: IRTerm[] = [ root ];
+    while( stack.length > 0 )
+    {
+        const t = stack.pop()!;
+        if( t instanceof IRError ) return true;
+        for( const c of t.children() ) stack.push( c );
+    }
+    return false;
 }

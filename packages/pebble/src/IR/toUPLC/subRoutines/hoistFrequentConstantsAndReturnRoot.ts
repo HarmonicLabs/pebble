@@ -1,0 +1,207 @@
+import { IRApp } from "../../IRNodes/IRApp";
+import { IRCase } from "../../IRNodes/IRCase";
+import { IRConst } from "../../IRNodes/IRConst";
+import { IRConstr } from "../../IRNodes/IRConstr";
+import { IRFunc } from "../../IRNodes/IRFunc";
+import { IRVar } from "../../IRNodes/IRVar";
+import { IRTerm } from "../../IRTerm";
+import { _modifyChildFromTo } from "../_internal/_modifyChildFromTo";
+import { hasTracePoints } from "../_internal/builtinInfo";
+
+/**
+ * Exact flat bit-length estimate for a UPLC integer or bytestring constant.
+ * (4 bits `con` tag + 5 bits type-tag list + payload bits.)
+ */
+function constBitLength( c: IRConst ): number | undefined
+{
+    const val = c.value;
+    if( typeof val === "bigint" )
+    {
+        const zz = val >= 0n ? val * 2n : -val * 2n - 1n;
+        let bits = 0;
+        let tmp = zz;
+        while( tmp > 0n ) { bits++; tmp >>= 1n; }
+        const bytes = Math.max( 1, Math.ceil( bits / 7 ) );
+        return 9 + bytes * 8;
+    }
+    if( val instanceof Uint8Array )
+    {
+        if( val.length < 2 ) return undefined;
+        const nChunks = Math.max( 1, Math.ceil( val.length / 255 ) );
+        return 13 + ( val.length + nChunks + 1 ) * 8;
+    }
+    return undefined;
+}
+
+function constKey( c: IRConst ): string | undefined
+{
+    const val = c.value;
+    if( typeof val === "bigint" ) return "I:" + val.toString();
+    if( val instanceof Uint8Array )
+    {
+        if( val.length < 2 ) return undefined;
+        let hex = "B:";
+        for( let i = 0; i < val.length; i++ )
+        {
+            hex += val[i].toString( 16 ).padStart( 2, "0" );
+        }
+        return hex;
+    }
+    return undefined;
+}
+
+function isDirectLetRhs( c: IRConst ): boolean
+{
+    const p = c.parent;
+    if( p instanceof IRApp && p.arg === c && p.fn instanceof IRFunc ) return true;
+    if(
+        p instanceof IRConstr
+        && Number( p.index ) === 0
+        && p.parent instanceof IRCase
+        && p.parent.continuations.length === 1
+        && p.parent.continuations[0] instanceof IRFunc
+    ) return true;
+    return false;
+}
+
+/**
+ * Local/region-scoped frequent constant hoisting (generalized from `lodl-try2/post.py`
+ * and `colll78-v2`):
+ *
+ * 1. First hoists constants that occur repeatedly INSIDE individual top-level
+ *    definitions (bound privately RIGHT OUTSIDE that definition so every
+ *    reference is 1-byte `dbn < 128`, never pinned to `dbn > 300` by an early
+ *    startup user!).
+ * 2. Then hoists remaining multi-byte constants (`>= 25` bits — i.e., integers
+ *    outside `[-64, 63]` or bytestrings `>= 2` bytes) that repeat across the
+ *    whole program with >= 24 bits net flat savings (even at 2-byte vars for
+ *    large constants; 1-byte ints `-64..63` are ONLY hoisted locally inside a
+ *    region so they never suffer 20-bit var encoding!).
+ */
+const MIN_SAVING_BITS = 24;
+const VAR_BITS_1B = 12;
+const BIND_OVERHEAD_BITS = 16;
+
+function hoistInRegion( region: IRTerm, allowSmallInt: boolean ): IRTerm
+{
+    if( region instanceof IRConst || region instanceof IRVar ) return region;
+
+    const groups = new Map<string, { sample: IRConst; bits: number; nodes: IRConst[] }>();
+    const stack: IRTerm[] = [ region ];
+
+    while( stack.length > 0 )
+    {
+        const t = stack.pop()!;
+        if( t instanceof IRConst )
+        {
+            if( hasTracePoints( t ) || isDirectLetRhs( t ) ) continue;
+            const bits = constBitLength( t );
+            const key = constKey( t );
+            if( bits === undefined || key === undefined ) continue;
+            if( !allowSmallInt && bits <= 17 ) continue;
+            let entry = groups.get( key );
+            if( !entry )
+            {
+                entry = { sample: t, bits, nodes: [] };
+                groups.set( key, entry );
+            }
+            entry.nodes.push( t );
+            continue;
+        }
+        for( const c of t.children() ) stack.push( c );
+    }
+
+    const toHoist: Array<{ sym: symbol; val: IRConst; nodes: IRConst[]; saving: number }> = [];
+    for( const { sample, bits, nodes } of groups.values() )
+    {
+        if( nodes.length < 2 ) continue;
+        // For global pass (allowSmallInt === false), conservatively account for up to 16b avg var cost
+        // unless large constant; for local region pass, var is guaranteed 1-byte (12b).
+        const varBits = allowSmallInt ? VAR_BITS_1B : ( bits >= 25 ? 14 : 20 );
+        const saving = ( bits - varBits ) * nodes.length - ( bits + BIND_OVERHEAD_BITS );
+        if( saving < MIN_SAVING_BITS ) continue;
+        const sym = Symbol( typeof sample.value === "bigint" ? `c_${sample.value}` : "cbs" );
+        toHoist.push({
+            sym,
+            val: sample.clone() as IRConst,
+            nodes,
+            saving
+        });
+    }
+
+    if( toHoist.length === 0 ) return region;
+
+    toHoist.sort( ( a, b ) => b.saving - a.saving );
+
+    for( const { sym, nodes } of toHoist )
+    {
+        for( const n of nodes )
+        {
+            if( n.parent ) _modifyChildFromTo( n.parent, n, new IRVar( sym ) );
+        }
+    }
+
+    let wrapped: IRTerm = region;
+    for( let i = toHoist.length - 1; i >= 0; i-- )
+    {
+        wrapped = new IRApp(
+            new IRFunc( [ toHoist[i].sym ], wrapped ),
+            toHoist[i].val
+        );
+    }
+    return wrapped;
+}
+
+export function hoistFrequentConstantsAndReturnRoot( root: IRTerm ): IRTerm
+{
+    if( root instanceof IRConst || root instanceof IRVar ) return root;
+
+    // Step 1: Region-local hoisting on each top-level let/case-constr RHS and final body.
+    // Keeps local constants (including 1-byte ints used >= 12x in one function) right next
+    // to their users so their de Bruijn indices stay well below 128!
+    let cur: IRTerm = root;
+    while( true )
+    {
+        if( cur instanceof IRApp && cur.fn instanceof IRFunc && cur.fn.params.length === 1 )
+        {
+            const oldArg = cur.arg;
+            const newArg = hoistInRegion( oldArg, true );
+            if( newArg !== oldArg ) _modifyChildFromTo( cur, oldArg, newArg );
+            cur = cur.fn.body;
+            continue;
+        }
+        if(
+            cur instanceof IRCase
+            && cur.continuations.length === 1
+            && cur.continuations[0] instanceof IRFunc
+            && cur.constrTerm instanceof IRConstr
+            && Number( cur.constrTerm.index ) === 0
+            && cur.continuations[0].params.length === cur.constrTerm.fields.length
+        ) {
+            const constr = cur.constrTerm;
+            for( let i = 0; i < constr.fields.length; i++ )
+            {
+                const oldF = constr.fields[i];
+                const newF = hoistInRegion( oldF, true );
+                if( newF !== oldF ) _modifyChildFromTo( constr, oldF, newF );
+            }
+            cur = cur.continuations[0].body;
+            continue;
+        }
+        break;
+    }
+
+    // Hoist constants repeated inside the entry body itself right above the entry body
+    if( cur !== root )
+    {
+        const oldParent = cur.parent;
+        if( oldParent )
+        {
+            const newBody = hoistInRegion( cur, true );
+            if( newBody !== cur ) _modifyChildFromTo( oldParent, cur, newBody );
+        }
+    }
+
+    // Step 2: Cross-region pass for remaining multi-byte constants (>= 25 bits)
+    return hoistInRegion( root, false );
+}

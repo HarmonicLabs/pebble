@@ -19,7 +19,14 @@ import { replaceHoistedWithLetted } from "./subRoutines/replaceHoistedWithLetted
 import { IRApp, IRCase, IRConstr, IRFunc, IRNative, IRVar } from "../IRNodes";
 import { replaceForcedNativesWithHoisted } from "./subRoutines/replaceForcedNativesWithHoisted";
 import { hoistPartialBuiltins } from "./subRoutines/hoistPartialBuiltins";
-import { performUplcOptimizationsAndReturnRoot } from "./subRoutines/performUplcOptimizationsAndReturnRoot/performUplcOptimizationsAndReturnRoot";
+import { hoistLoopInvariantPartialBuiltinsAndReturnRoot } from "./subRoutines/hoistLoopInvariantPartialBuiltinsAndReturnRoot";
+import { hoistFrequentConstantsAndReturnRoot } from "./subRoutines/hoistFrequentConstantsAndReturnRoot";
+import { scopeAndOrderBindingsAndReturnRoot } from "./subRoutines/scopeAndOrderBindingsAndReturnRoot";
+import { ensureUniqueBinderSymbols } from "./subRoutines/ensureUniqueBinderSymbols";
+import {
+    groupMultiArgCallsAndReturnRoot,
+    performUplcOptimizationsAndReturnRoot,
+} from "./subRoutines/performUplcOptimizationsAndReturnRoot/performUplcOptimizationsAndReturnRoot";
 import { etaReduceLambdasAndReturnRoot } from "./subRoutines/etaReduceLambdasAndReturnRoot";
 import { rewriteNativesAppliedToConstantsAndReturnRoot } from "./subRoutines/rewriteNativesAppliedToConstantsAndReturnRoot";
 import { eliminateDataRoundTripsAndReturnRoot } from "./subRoutines/eliminateDataRoundTripsAndReturnRoot";
@@ -373,6 +380,12 @@ export function compileIRToUPLC(
     term = removeUnusedVarsAndReturnRoot( term );
     dbgClosed( term, "removeUnusedVarsAndReturnRoot" );
 
+    // Alpha-rename any duplicate binder symbols left by cloned IR subtrees so
+    // downstream grouping, partial-builtin hoisting, and dominator scoping
+    // never encounter ambiguous binders.
+    ensureUniqueBinderSymbols( term );
+    dbgClosed( term, "ensureUniqueBinderSymbols" );
+
     // Second eta-reduction pass AFTER letted/hoisted resolution: masks and
     // derived constants that were opaque `IRLetted` expressions at the early
     // pass are now bound `IRVar`s, so wrappers like `(x) => andByteString(false, mask, x)`
@@ -389,6 +402,17 @@ export function compileIRToUPLC(
     // inside nested closures are skipped — see the pass for details.
     term = inlineSingleUseLetBindingsAndReturnRoot( term );
     dbgClosed( term, "inlineSingleUseLetBindingsAndReturnRoot" );
+
+    // Post-let multi-stage partial builtin hoisting: lifts loop/function-invariant
+    // under-saturated partial builtin applications (including multi-stage chains
+    // through bound variables like `v11(896)` where `v11 = integerToByteString(false)`
+    // or `indexByteString(hBytes)`) immediately outside their enclosing closure.
+    term = hoistLoopInvariantPartialBuiltinsAndReturnRoot( term );
+    dbgClosed( term, "hoistLoopInvariantPartialBuiltinsAndReturnRoot" );
+
+    term = inlineSingleUseLetBindingsAndReturnRoot( term );
+    dbgClosed( term, "inlineSingleUseLetBindingsAndReturnRoot:postPartialHoist" );
+
     // inlining brings encoders adjacent to their decoders: final sweep
     term = eliminateDataRoundTripsAndReturnRoot( term );
     dbgClosed( term, "eliminateDataRoundTripsAndReturnRoot" );
@@ -401,7 +425,23 @@ export function compileIRToUPLC(
     // the optimization passes can create fresh single-use bindings
     // (case-of-known-constr rewrites etc.) — inline them too
     term = inlineSingleUseLetBindingsAndReturnRoot( term );
-    dbgClosed( term, "inlineSingleUseLetBindingsAndReturnRoot" );
+    dbgClosed( term, "inlineSingleUseLetBindingsAndReturnRoot:postOpt" );
+
+    // Hoist frequently repeated integer & bytestring literals whose flat
+    // encoding savings exceed binding overhead (>= 24 bits net saved).
+    term = hoistFrequentConstantsAndReturnRoot( term );
+    dbgClosed( term, "hoistFrequentConstantsAndReturnRoot" );
+
+    // Immediate-dominator scoping, strict single-use setup inlining,
+    // weighted reverse-postorder + `_near_users` de Bruijn proximity ordering,
+    // and `Case(Constr 0)` grouping for k >= 3 mutually-independent bindings.
+    term = scopeAndOrderBindingsAndReturnRoot( term );
+    dbgClosed( term, "scopeAndOrderBindingsAndReturnRoot" );
+
+    // Pack any remaining >= 3-argument calls exposed by post-opt inlining into
+    // `Case(Constr 0, [f])` without disturbing the de Bruijn binder order.
+    term = groupMultiArgCallsAndReturnRoot( term );
+    dbgClosed( term, "groupMultiArgCallsAndReturnRoot" );
 
     // Rewrite strictIfThenElse into IRCase-over-Const, and prune
     // trailing IRError continuations from any IRCase.

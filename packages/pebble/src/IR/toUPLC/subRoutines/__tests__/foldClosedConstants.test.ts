@@ -91,10 +91,90 @@ describe("foldClosedConstantsAndReturnRoot", () => {
         const out = foldClosedConstantsAndReturnRoot( term );
         const evalFolded = Machine.eval( new Application( out, UPLCConst.int( 5 ) ) );
         expect( evalFolded.result ).toEqual( evalOrig.result );
-        const innerLam = ( ( out as Case ).continuations[0] as Lambda ).body as Lambda;
-        const innerApp = innerLam.body as Application;
+        // Folding `v1 * 3` -> `90` leaves the Case-Constr binding dead, so the wrapper is pruned too
+        expect( out ).toBeInstanceOf( Lambda );
+        const innerApp = ( out as Lambda ).body as Application;
         expect( innerApp.arg ).toBeInstanceOf( UPLCConst );
         expect( ( innerApp.arg as UPLCConst ).value ).toBe( 90n );
+    });
+
+    test("shares identical closed ByteString values across distinct expressions via UPLCVar", () => {
+        // let a = replicateByte 32 0 in
+        // let b = appendByteString (replicateByte 16 0) (replicateByte 16 0) in
+        // appendByteString a b
+        const zeros32 = new Application(
+            new Application( Builtin.replicateByte, UPLCConst.int( 32 ) ),
+            UPLCConst.int( 0 )
+        );
+        const zeros16 = new Application(
+            new Application( Builtin.replicateByte, UPLCConst.int( 16 ) ),
+            UPLCConst.int( 0 )
+        );
+        const zeros32Alt = new Application(
+            new Application( Builtin.appendByteString, zeros16 ),
+            zeros16.clone()
+        );
+        const term = new Application(
+            new Lambda(
+                new Application(
+                    new Lambda(
+                        new Application(
+                            new Application( Builtin.appendByteString, new UPLCVar( 1 ) ),
+                            new UPLCVar( 0 )
+                        )
+                    ),
+                    zeros32Alt
+                )
+            ),
+            zeros32
+        );
+
+        const origEval = Machine.eval( term.clone() );
+        const out = foldClosedConstantsAndReturnRoot( term );
+        const optEval = Machine.eval( out );
+
+        expect( optEval.result ).toEqual( origEval.result );
+        expect( optEval.budgetSpent.cpu ).toBeLessThan( origEval.budgetSpent.cpu );
+        expect( optEval.budgetSpent.mem ).toBeLessThan( origEval.budgetSpent.mem );
+    });
+
+    test("derives complemented closed ByteString via complementByteString of binding in scope", () => {
+        // let z = replicateByte 64 0 in
+        // let ones = appendByteString (replicateByte 32 255) (replicateByte 32 255) in
+        // appendByteString z ones
+        const z = new Application(
+            new Application( Builtin.replicateByte, UPLCConst.int( 64 ) ),
+            UPLCConst.int( 0 )
+        );
+        const ff32 = new Application(
+            new Application( Builtin.replicateByte, UPLCConst.int( 32 ) ),
+            UPLCConst.int( 255 )
+        );
+        const ones64 = new Application(
+            new Application( Builtin.appendByteString, ff32 ),
+            ff32.clone()
+        );
+        const term = new Application(
+            new Lambda(
+                new Application(
+                    new Lambda(
+                        new Application(
+                            new Application( Builtin.appendByteString, new UPLCVar( 1 ) ),
+                            new UPLCVar( 0 )
+                        )
+                    ),
+                    ones64
+                )
+            ),
+            z
+        );
+
+        const origEval = Machine.eval( term.clone() );
+        const out = foldClosedConstantsAndReturnRoot( term );
+        const optEval = Machine.eval( out );
+
+        expect( optEval.result ).toEqual( origEval.result );
+        expect( optEval.budgetSpent.mem ).toBeLessThan( origEval.budgetSpent.mem );
     });
 
 });

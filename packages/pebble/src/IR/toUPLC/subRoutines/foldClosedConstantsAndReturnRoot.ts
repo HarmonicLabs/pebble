@@ -1,5 +1,6 @@
 import {
     Application,
+    Builtin,
     Case,
     Constr,
     Delay,
@@ -169,6 +170,197 @@ function tryEvalClosed(
     catch {
         return undefined;
     }
+}
+
+function bytesEqual( a: Uint8Array, b: Uint8Array ): boolean
+{
+    if( a.length !== b.length ) return false;
+    for( let i = 0; i < a.length; i++ ) if( a[i] !== b[i] ) return false;
+    return true;
+}
+
+function bytesComplementEqual( a: Uint8Array, b: Uint8Array ): boolean
+{
+    if( a.length !== b.length ) return false;
+    for( let i = 0; i < a.length; i++ ) if( a[i] !== ( b[i] ^ 0xff ) ) return false;
+    return true;
+}
+
+function findBytesSubarray( haystack: Uint8Array, needle: Uint8Array ): number
+{
+    const nLen = needle.length;
+    const limit = haystack.length - nLen;
+    if( limit < 0 || nLen === 0 ) return -1;
+    const first = needle[0];
+    const last = needle[ nLen - 1 ];
+    outer: for( let i = 0; i <= limit; i++ )
+    {
+        if( haystack[i] !== first || haystack[ i + nLen - 1 ] !== last ) continue;
+        for( let j = 1; j < nLen - 1; j++ )
+        {
+            if( haystack[ i + j ] !== needle[j] ) continue outer;
+        }
+        return i;
+    }
+    return -1;
+}
+
+const STEP_FEE_LOVELACE = 6.92;
+const BYTE_FEE_LOVELACE = 15.0;
+
+/**
+ * Given a closed term `origTerm` at `localDepth` below `topValues` that
+ * evaluated to `evaluated` (`CEKConst`), check if an already-evaluated binding
+ * in `topValues` can derive the exact same constant more cheaply via:
+ *  1. Direct variable reference (`UPLCVar`, exact semantic CSE for bytes/bigint)
+ *  2. `complementByteString(var)` (for byte strings >= 16 bytes)
+ *  3. `sliceByteString(at, len, var)` (for byte strings >= 16 bytes)
+ *
+ * Returns a replacement term only when total estimated fee strictly decreases
+ * AND encoded flat size does not grow.
+ */
+function tryDeriveFromTopScope(
+    origTerm: UPLCTerm,
+    localDepth: number,
+    evaluated: { value: CEKValueObj; discharged: UPLCTerm; cpu: bigint; mem: bigint },
+    topValues: readonly ( CEKValueObj | undefined )[],
+    origBits: number,
+): UPLCTerm | undefined
+{
+    if( origTerm instanceof UPLCVar ) return undefined;
+    if( !( evaluated.value instanceof CEKConst ) && evaluated.value.tag !== 0 ) return undefined;
+
+    const targetVal = ( evaluated.value as CEKConst ).value;
+    const isBytes = targetVal instanceof Uint8Array;
+    const isInt = typeof targetVal === "bigint";
+    if( !isBytes && !isInt ) return undefined;
+
+    const origFee =
+        Number( evaluated.cpu ) * 0.0000721
+        + Number( evaluated.mem ) * 0.0577
+        + ( origBits / 8 ) * BYTE_FEE_LOVELACE;
+
+    const isRedex = isFoldableRedex( origTerm );
+    // For already-constant literals, never increase flat size; for evaluated redexes
+    // (like helper calls constructing a slice), allow up to 5 extra bytes when total
+    // mainnet fee (including ref-script bytes) drops by >= 50 lovelace.
+    const maxBits = isRedex ? origBits + 40 : origBits;
+    const minFeeDrop = isRedex ? 50 : 15;
+
+    let bestTerm: UPLCTerm | undefined;
+    let bestFee = origFee - minFeeDrop;
+
+    // Scan from innermost binding outward (smallest de Bruijn index first)
+    for( let idx = topValues.length - 1; idx >= 0; idx-- )
+    {
+        const tv = topValues[idx];
+        if( !tv || ( !( tv instanceof CEKConst ) && tv.tag !== 0 ) ) continue;
+        const prevVal = ( tv as CEKConst ).value;
+        const dbn = localDepth + ( topValues.length - 1 - idx );
+
+        if( isInt && typeof prevVal === "bigint" )
+        {
+            if( prevVal === targetVal )
+            {
+                const cand = new UPLCVar( dbn );
+                const candBits = encodedUplcBitLength( cand );
+                if( candBits <= origBits )
+                {
+                    const candFee = STEP_FEE_LOVELACE + ( candBits / 8 ) * BYTE_FEE_LOVELACE;
+                    if( candFee < bestFee )
+                    {
+                        bestFee = candFee;
+                        bestTerm = cand;
+                        if( dbn <= 127 ) break; // optimal exact 1-byte var
+                    }
+                }
+            }
+            continue;
+        }
+
+        if( isBytes && prevVal instanceof Uint8Array )
+        {
+            const target = targetVal as Uint8Array;
+            if( prevVal.length < target.length ) continue;
+
+            // 1. Exact byte-string match
+            if( bytesEqual( prevVal, target ) )
+            {
+                const cand = new UPLCVar( dbn );
+                const candBits = encodedUplcBitLength( cand );
+                if( candBits <= origBits )
+                {
+                    const candFee = STEP_FEE_LOVELACE + ( candBits / 8 ) * BYTE_FEE_LOVELACE;
+                    if( candFee < bestFee )
+                    {
+                        bestFee = candFee;
+                        bestTerm = cand;
+                        if( dbn <= 127 ) break;
+                    }
+                }
+                continue;
+            }
+
+            if( target.length < 16 ) continue;
+
+            // 2. Bitwise complement match
+            if( bytesComplementEqual( prevVal, target ) )
+            {
+                const cand = new Application( Builtin.complementByteString, new UPLCVar( dbn ) );
+                const candBits = encodedUplcBitLength( cand );
+                if( candBits <= maxBits )
+                {
+                    const words = Math.ceil( target.length / 8 );
+                    const cfee = ( 107878 + 680 * words ) * 0.0000721 + words * 0.0577;
+                    const candFee = 3 * STEP_FEE_LOVELACE + cfee + ( candBits / 8 ) * BYTE_FEE_LOVELACE;
+                    if( candFee < bestFee )
+                    {
+                        bestFee = candFee;
+                        bestTerm = cand;
+                    }
+                }
+                continue;
+            }
+
+            // 3. Contiguous slice match (only search reasonably bounded haystacks <= 8KB)
+            if( prevVal.length <= 8192 )
+            {
+                const at = findBytesSubarray( prevVal, target );
+                if( at >= 0 )
+                {
+                    // Inside a runtime lambda (`localDepth > 0`), pack the 3-arg call as
+                    // `Case(Constr 0)` to save 1 CEK step per call; at top-level startup
+                    // (`localDepth === 0`, runs once), `Application` is 10 bits smaller.
+                    const candSlice = localDepth > 0
+                        ? new Case(
+                            new Constr( 0, [ UPLCConst.int( at ), UPLCConst.int( target.length ), new UPLCVar( dbn ) ] ),
+                            [ Builtin.sliceByteString ]
+                        )
+                        : new Application(
+                            new Application(
+                                new Application( Builtin.sliceByteString, UPLCConst.int( at ) ),
+                                UPLCConst.int( target.length )
+                            ),
+                            new UPLCVar( dbn )
+                        );
+                    const candBits = encodedUplcBitLength( candSlice );
+                    if( candBits <= maxBits )
+                    {
+                        // sliceByteString is O(1): ~23K CPU, 4 mem -> ~1.9 lovelace
+                        const steps = localDepth > 0 ? 6 : 7;
+                        const candFee = steps * STEP_FEE_LOVELACE + 1.9 + ( candBits / 8 ) * BYTE_FEE_LOVELACE;
+                        if( candFee < bestFee )
+                        {
+                            bestFee = candFee;
+                            bestTerm = candSlice;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return bestTerm;
 }
 
 function isPureConstantValue( v: CEKValueObj ): boolean
@@ -367,10 +559,19 @@ export function foldClosedConstantsAndReturnRoot(
             if( evaluated && isPureConstantValue( evaluated.value ) )
             {
                 const oldBits = encodedUplcBitLength( term );
+                const derived = tryDeriveFromTopScope( term, localDepth, evaluated, topValues, oldBits );
                 const newBits = encodedUplcBitLength( evaluated.discharged );
                 if( newBits <= oldBits )
                 {
+                    if( derived && encodedUplcBitLength( derived ) < newBits )
+                    {
+                        return derived;
+                    }
                     return evaluated.discharged;
+                }
+                if( derived )
+                {
+                    return derived;
                 }
             }
         }
@@ -380,6 +581,18 @@ export function foldClosedConstantsAndReturnRoot(
 
     function walkTopSpine( node: UPLCTerm ): UPLCTerm
     {
+        // Descend through outer entry parameter lambdas (e.g. `\pk msg sig -> ...`
+        // when `delayHoists: true` places hoisted constants inside the validator lambda)
+        if( node instanceof Lambda )
+        {
+            topValues.push( undefined );
+            dischargedTop.push( undefined );
+            node.body = walkTopSpine( node.body );
+            topValues.pop();
+            dischargedTop.pop();
+            return node;
+        }
+
         // Pattern 1: ((λ. body) arg)
         if(
             node instanceof Application
@@ -400,6 +613,12 @@ export function foldClosedConstantsAndReturnRoot(
                 {
                     valObj = evaluated.value;
                     disTerm = evaluated.discharged;
+                    if( isPureConstantValue( evaluated.value ) )
+                    {
+                        const oldBits = encodedUplcBitLength( node.arg );
+                        const derived = tryDeriveFromTopScope( node.arg, 0, evaluated, topValues, oldBits );
+                        if( derived ) node.arg = derived;
+                    }
                 }
             }
 
@@ -463,6 +682,12 @@ export function foldClosedConstantsAndReturnRoot(
                         {
                             valObj = evaluated.value;
                             disTerm = evaluated.discharged;
+                            if( isPureConstantValue( evaluated.value ) )
+                            {
+                                const oldBits = encodedUplcBitLength( constr.terms[i] );
+                                const derived = tryDeriveFromTopScope( constr.terms[i], 0, evaluated, topValues, oldBits );
+                                if( derived ) constr.terms[i] = derived;
+                            }
                         }
                     }
                     evals.push({ val: valObj, dis: disTerm });
@@ -481,8 +706,77 @@ export function foldClosedConstantsAndReturnRoot(
                     topValues.pop();
                     dischargedTop.pop();
                 }
+
+                // Prune any pure closed fields that became dead after folding/sharing
+                let body = deepestLam.body;
+                const keptTerms: UPLCTerm[] = [];
+                // Remove dead fields from innermost (`i = nLams - 1`, dbn 0) to outermost
+                // so unshifting indices stays straightforward:
+                const alive: boolean[] = new Array( nLams ).fill( true );
+                let deadCount = 0;
+                for( let i = 0; i < nLams; i++ )
+                {
+                    const dbn = nLams - 1 - i;
+                    if( evals[i].val !== undefined && countDbnUses( body, dbn ) === 0 )
+                    {
+                        alive[i] = false;
+                        deadCount++;
+                    }
+                }
+                if( deadCount > 0 )
+                {
+                    // Remove dead lambdas from innermost (`i = nLams - 1`) downward;
+                    // at step `i`, the current dbn of original slot `i` is `curLiveBelow`!
+                    let liveBelow = 0;
+                    for( let i = nLams - 1; i >= 0; i-- )
+                    {
+                        if( alive[i] )
+                        {
+                            keptTerms.unshift( constr.terms[i] );
+                            liveBelow++;
+                        }
+                        else
+                        {
+                            // Slot `i` sits at dbn = liveBelow (0 uses); unshift all dbn > liveBelow by -1
+                            body = shiftFreeVars( body, -1, liveBelow + 1 );
+                        }
+                    }
+                    if( keptTerms.length === 0 ) return body;
+                    if( keptTerms.length === 1 ) return new Application( new Lambda( body ), keptTerms[0] );
+                    if( keptTerms.length === 2 )
+                    {
+                        return new Application(
+                            new Lambda(
+                                new Application(
+                                    new Lambda( body ),
+                                    shiftFreeVars( keptTerms[1], 1, 0 )
+                                )
+                            ),
+                            keptTerms[0]
+                        );
+                    }
+                    let wrappedCont: UPLCTerm = body;
+                    for( let i = 0; i < keptTerms.length; i++ ) wrappedCont = new Lambda( wrappedCont );
+                    return new Case( new Constr( 0, keptTerms ), [ wrappedCont ] );
+                }
+
                 return node;
             }
+        }
+
+        // Pattern 3: multi-branch `case scrut [b0, b1, ...]` (e.g. `if (cond) return false; else <delayed setup>`)
+        // Descend into each branch while keeping outer `topValues` visible and isolating branch-local bindings!
+        if( node instanceof Case && node.continuations.length >= 2 )
+        {
+            node.constrTerm = foldBottomUp( node.constrTerm, 0 );
+            for( let i = 0; i < node.continuations.length; i++ )
+            {
+                const savedLen = topValues.length;
+                node.continuations[i] = walkTopSpine( node.continuations[i] );
+                topValues.length = savedLen;
+                dischargedTop.length = savedLen;
+            }
+            return node;
         }
 
         // Remainder of body (usually the validator lambda or function body itself)

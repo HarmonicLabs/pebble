@@ -12,26 +12,8 @@ import { IRTerm } from "../../IRTerm";
 import { isClosedIRTerm } from "../../utils/isClosedIRTerm";
 import { irMeta } from "../../sourceMap/irRanges";
 import { _modifyChildFromTo } from "../_internal/_modifyChildFromTo";
-
-/**
- * Monomorphic pure builtins whose under-saturated partial applications with
- * constant or loop-invariant variable arguments are pure values worth hoisting
- * out of loops/reusable functions and deduplicating when shared.
- */
-const hoistablePartialBuiltinArity: ReadonlyMap<IRNativeTag, number> = new Map<IRNativeTag, number>([
-    [ IRNativeTag.andByteString, 3 ],
-    [ IRNativeTag.orByteString, 3 ],
-    [ IRNativeTag.xorByteString, 3 ],
-    [ IRNativeTag.sliceByteString, 3 ],
-    [ IRNativeTag.integerToByteString, 3 ],
-    [ IRNativeTag.appendByteString, 2 ],
-    [ IRNativeTag.consByteString, 2 ],
-    [ IRNativeTag.byteStringToInteger, 2 ],
-    [ IRNativeTag.addInteger, 2 ],
-    [ IRNativeTag.subtractInteger, 2 ],
-    [ IRNativeTag.multiplyInteger, 2 ],
-    [ IRNativeTag.equalsInteger, 2 ],
-]);
+import { BUILTIN_ARITY } from "../_internal/builtinInfo";
+import { isForcedNativeTag } from "../../IRNodes/IRNative/isForcedNative";
 
 function isAtomicValue( t: IRTerm ): boolean
 {
@@ -59,9 +41,10 @@ function matchPartialBuiltin( node: IRApp ): PartialMatch | undefined
         cur = cur.fn instanceof IRHoisted ? cur.fn.hoisted : cur.fn;
     }
     if( !( cur instanceof IRNative ) ) return undefined;
+    if( isForcedNativeTag( cur.tag ) ) return undefined;
     if( irMeta( cur ).tracePoints?.length ) return undefined;
-    const arity = hoistablePartialBuiltinArity.get( cur.tag );
-    if( typeof arity !== "number" || nArgs >= arity ) return undefined;
+    const arity = BUILTIN_ARITY.get( cur.tag );
+    if( typeof arity !== "number" || arity < 2 || nArgs >= arity ) return undefined;
     return { tag: cur.tag, nArgs, varSyms };
 }
 
@@ -86,6 +69,12 @@ export function hoistPartialBuiltins( root: IRTerm ): boolean
     // A partial app at repeatedDepth D whose vars are all bound at depth < D is invariant
     // across at least one enclosing loop or reusable function!
     const symBindDepth = new Map<symbol, number>();
+    const symOrder = new Map<symbol, number>();
+    let nextSymOrd = 0;
+    const recordBinder = ( s: symbol, depth: number ) => {
+        symBindDepth.set( s, depth );
+        if( !symOrder.has( s ) ) symOrder.set( s, nextSymOrd++ );
+    };
 
     interface Candidate {
         node: IRApp;
@@ -115,7 +104,7 @@ export function hoistPartialBuiltins( root: IRTerm ): boolean
         return Number.POSITIVE_INFINITY;
     }
 
-    function maybeSwapCommutativePair( appB: IRApp, appA: IRApp ): void
+    function maybeSwapCommutativePair( appB: IRApp, appA: IRApp, repeatedDepth: number ): void
     {
         if(
             irMeta( appB ).tracePoints?.length
@@ -125,10 +114,18 @@ export function hoistPartialBuiltins( root: IRTerm ): boolean
         const b = appB.arg;
         const rankB = atomRank( b );
         if( rankB === Number.POSITIVE_INFINITY ) return;
+        // Only swap if `b` is actually hoistable (constant or bound strictly outside
+        // the current repeated scope) — never perturb local-variable order like `acc + i`.
+        if( rankB !== -1 && rankB >= repeatedDepth ) return;
         const rankA = atomRank( a );
         const shouldSwap =
             rankB < rankA
-            || ( rankB === rankA && a instanceof IRVar && b instanceof IRVar && b.hash < a.hash );
+            || (
+                rankB === rankA
+                && a instanceof IRVar
+                && b instanceof IRVar
+                && ( symOrder.get( b.name ) ?? Number.POSITIVE_INFINITY ) < ( symOrder.get( a.name ) ?? Number.POSITIVE_INFINITY )
+            );
         if( !shouldSwap ) return;
         const newA = b.clone();
         const newB = a.clone();
@@ -136,7 +133,7 @@ export function hoistPartialBuiltins( root: IRTerm ): boolean
         _modifyChildFromTo( appB, b, newB );
     }
 
-    function tryCanonicalizeCommutative( node: IRApp ): void
+    function tryCanonicalizeCommutative( node: IRApp, repeatedDepth: number ): void
     {
         if( !( node.fn instanceof IRApp ) ) return;
         const app1 = node.fn;
@@ -149,7 +146,7 @@ export function hoistPartialBuiltins( root: IRTerm ): boolean
                 || head1.tag === IRNativeTag.equalsInteger
             )
         ) {
-            maybeSwapCommutativePair( node, app1 );
+            maybeSwapCommutativePair( node, app1, repeatedDepth );
             return;
         }
         if( app1.fn instanceof IRApp )
@@ -164,7 +161,7 @@ export function hoistPartialBuiltins( root: IRTerm ): boolean
                     || head0.tag === IRNativeTag.xorByteString
                 )
             ) {
-                maybeSwapCommutativePair( node, app1 );
+                maybeSwapCommutativePair( node, app1, repeatedDepth );
             }
         }
     }
@@ -173,7 +170,7 @@ export function hoistPartialBuiltins( root: IRTerm ): boolean
     {
         if( node instanceof IRApp )
         {
-            tryCanonicalizeCommutative( node );
+            tryCanonicalizeCommutative( node, repeatedDepth );
             const match = matchPartialBuiltin( node );
             if( match )
             {
@@ -195,11 +192,11 @@ export function hoistPartialBuiltins( root: IRTerm ): boolean
         const nextDepth = repeatedDepth + ( isReusableLambda( node ) ? 1 : 0 );
         if( node instanceof IRFunc )
         {
-            for( const p of node.params ) symBindDepth.set( p, nextDepth );
+            for( const p of node.params ) recordBinder( p, nextDepth );
         }
         else if( node instanceof IRRecursive )
         {
-            symBindDepth.set( node.name, nextDepth );
+            recordBinder( node.name, nextDepth );
         }
 
         for( const child of node.children() )

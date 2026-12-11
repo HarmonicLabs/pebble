@@ -34,8 +34,120 @@ import { IRRecursive } from "../../IRNodes/IRRecursive";
 import { IRTerm } from "../../IRTerm";
 import { IRVar } from "../../IRNodes/IRVar";
 import { _modifyChildFromTo } from "../_internal/_modifyChildFromTo";
+import { BUILTIN_ARITY, TOTAL_BUILTINS } from "../_internal/builtinInfo";
 import { irMeta } from "../../sourceMap/irRanges";
 import { substituteInTracePoints } from "../../sourceMap/irTraces";
+
+interface EnvBuiltinInfo {
+    readonly total: boolean;
+    readonly remainingArity: number;
+}
+
+function collectEnvBuiltins( root: IRTerm ): Map<symbol, EnvBuiltinInfo>
+{
+    const seen = new Set<symbol>();
+    const ambiguous = new Set<symbol>();
+    const bindings: Array<[ symbol, IRTerm ]> = [];
+
+    const record = ( sym: symbol, rhs?: IRTerm ) => {
+        if( seen.has( sym ) ) { ambiguous.add( sym ); return; }
+        seen.add( sym );
+        if( rhs ) bindings.push([ sym, rhs ]);
+    };
+
+    const stack: IRTerm[] = [ root ];
+    while( stack.length > 0 )
+    {
+        const t = stack.pop()!;
+        if(
+            t instanceof IRCase
+            && t.constrTerm instanceof IRConstr
+            && Number( t.constrTerm.index ) === 0
+            && t.continuations.length === 1
+            && t.continuations[0] instanceof IRFunc
+        ) {
+            const fn = t.continuations[0];
+            const fields = t.constrTerm.fields;
+            const n = Math.min( fn.params.length, fields.length );
+            for( let i = 0; i < n; i++ ) record( fn.params[i], fields[i] );
+            for( let i = n; i < fn.params.length; i++ ) record( fn.params[i] );
+        }
+        else if( t instanceof IRApp && t.fn instanceof IRFunc && t.fn.params.length === 1 )
+        {
+            record( t.fn.params[0], t.arg );
+        }
+        else if( t instanceof IRFunc )
+        {
+            // Only record params if not already recorded via parent let/case-constr
+            const p = t.parent;
+            const handledByParent =
+                ( p instanceof IRApp && p.fn === t && t.params.length === 1 )
+                || (
+                    p instanceof IRCase
+                    && p.constrTerm instanceof IRConstr
+                    && Number( p.constrTerm.index ) === 0
+                    && p.continuations.length === 1
+                    && p.continuations[0] === t
+                );
+            if( !handledByParent )
+            {
+                for( const sym of t.params ) record( sym );
+            }
+        }
+        for( const c of t.children() ) stack.push( c );
+    }
+
+    const env = new Map<symbol, EnvBuiltinInfo>();
+    let progress = true;
+    while( progress )
+    {
+        progress = false;
+        for( const [ sym, rhs ] of bindings )
+        {
+            if( ambiguous.has( sym ) || env.has( sym ) ) continue;
+            const info = resolveTermBuiltinInfo( rhs, env );
+            if( info && info.remainingArity > 0 )
+            {
+                env.set( sym, info );
+                progress = true;
+            }
+        }
+    }
+    return env;
+}
+
+function resolveTermBuiltinInfo(
+    t: IRTerm,
+    env: ReadonlyMap<symbol, EnvBuiltinInfo>
+): EnvBuiltinInfo | undefined
+{
+    while( t instanceof IRHoisted ) t = t.hoisted;
+    while( t instanceof IRLetted ) t = t.value;
+    if( t instanceof IRNative )
+    {
+        const arity = BUILTIN_ARITY.get( t.tag );
+        if( typeof arity !== "number" ) return undefined;
+        return { total: TOTAL_BUILTINS.has( t.tag ), remainingArity: arity };
+    }
+    if( t instanceof IRVar )
+    {
+        return env.get( t.name );
+    }
+    if( t instanceof IRApp )
+    {
+        let cur: IRTerm = t;
+        let argc = 0;
+        while( cur instanceof IRApp )
+        {
+            argc++;
+            cur = cur.fn instanceof IRHoisted ? cur.fn.hoisted : cur.fn;
+        }
+        const base = resolveTermBuiltinInfo( cur, env );
+        if( !base || argc >= base.remainingArity ) return undefined;
+        return { total: base.total, remainingArity: base.remainingArity - argc };
+    }
+    return undefined;
+}
 
 export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
 {
@@ -46,6 +158,7 @@ export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
     while( didChange )
     {
         didChange = false;
+        const envBuiltins = collectEnvBuiltins( term );
         const stack: IRTerm[] = [ term ];
         outer: while( stack.length > 0 )
         {
@@ -79,7 +192,7 @@ export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
                     continue;
                 }
 
-                const pureVal = isEffectFree( value );
+                const pureVal = isEffectFree( value, envBuiltins );
                 const stats = countVarUses( fn.body, p, pureVal );
 
                 if( stats.count === 0 )
@@ -143,7 +256,7 @@ export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
                     const stats = countVarUses( fn.body, p, false );
                     if(
                         (
-                            ( stats.count === 0 && isEffectFree( value ) )
+                            ( stats.count === 0 && isEffectFree( value, envBuiltins ) )
                             || ( stats.count === 1 && isSyntacticValue( value ) )
                         )
                         && !containsAnyFreeVar( value, fn.params )
@@ -191,7 +304,7 @@ export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
                     }
                     else
                     {
-                        const pureVal = isEffectFree( value );
+                        const pureVal = isEffectFree( value, envBuiltins );
                         const stats = countVarUses( fn.body, p, pureVal && !isUnderOuterLambda );
                         if(
                             stats.count === 0
@@ -249,7 +362,16 @@ export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
                     }
                     else if( remainingArgs.length === 2 && fn.params.length === 2 )
                     {
-                        replacement = new IRApp( new IRApp( fn, remainingArgs[0] ), remainingArgs[1] );
+                        replacement = new IRApp(
+                            new IRFunc(
+                                [ fn.params[0] ],
+                                new IRApp(
+                                    new IRFunc( [ fn.params[1] ], fn.body ),
+                                    remainingArgs[1]
+                                )
+                            ),
+                            remainingArgs[0]
+                        );
                     }
                     else
                     {
@@ -338,35 +460,7 @@ function containsAnyFreeVar( term: IRTerm, params: readonly symbol[] ): boolean
  * `IRHoisted`/`IRLetted` are transparent wrappers: we unwrap to check
  * the inner term.
  */
-const EFFECT_FREE_BUILTINS = new Map<IRNativeTag, number>([
-    [ IRNativeTag.addInteger, 2 ],
-    [ IRNativeTag.subtractInteger, 2 ],
-    [ IRNativeTag.multiplyInteger, 2 ],
-    [ IRNativeTag.equalsInteger, 2 ],
-    [ IRNativeTag.lessThanInteger, 2 ],
-    [ IRNativeTag.lessThanEqualInteger, 2 ],
-    [ IRNativeTag.appendByteString, 2 ],
-    [ IRNativeTag.lengthOfByteString, 1 ],
-    [ IRNativeTag.sliceByteString, 3 ],
-    [ IRNativeTag.equalsByteString, 2 ],
-    [ IRNativeTag.lessThanByteString, 2 ],
-    [ IRNativeTag.lessThanEqualsByteString, 2 ],
-    [ IRNativeTag.byteStringToInteger, 2 ],
-    [ IRNativeTag.andByteString, 3 ],
-    [ IRNativeTag.orByteString, 3 ],
-    [ IRNativeTag.xorByteString, 3 ],
-    [ IRNativeTag.complementByteString, 1 ],
-    [ IRNativeTag.shiftByteString, 2 ],
-    [ IRNativeTag.rotateByteString, 2 ],
-    [ IRNativeTag.countSetBits, 1 ],
-    [ IRNativeTag.findFirstSetBit, 1 ],
-    [ IRNativeTag._increment, 1 ],
-    [ IRNativeTag._decrement, 1 ],
-    [ IRNativeTag._isZero, 1 ],
-    [ IRNativeTag._not, 1 ],
-]);
-
-function isEffectFree( t: IRTerm ): boolean
+function isEffectFree( t: IRTerm, envBuiltins?: ReadonlyMap<symbol, EnvBuiltinInfo> ): boolean
 {
     if( irMeta( t ).tracePoints?.length ) return false;
     while( t instanceof IRHoisted )
@@ -381,22 +475,72 @@ function isEffectFree( t: IRTerm ): boolean
         || t instanceof IRVar
         || t instanceof IRDelayed
     ) return true;
-    if( t instanceof IRLetted ) return isEffectFree( t.value );
-    if( t instanceof IRConstr ) return Array.from( t.fields ).every( isEffectFree );
+    if( t instanceof IRLetted ) return isEffectFree( t.value, envBuiltins );
+    if( t instanceof IRConstr ) return Array.from( t.fields ).every( f => isEffectFree( f, envBuiltins ) );
     if( t instanceof IRApp )
     {
         const args: IRTerm[] = [];
         let cur: IRTerm = t;
         while( cur instanceof IRApp )
         {
+            if( irMeta( cur ).tracePoints?.length ) return false;
             args.push( cur.arg );
             cur = cur.fn instanceof IRHoisted ? cur.fn.hoisted : cur.fn;
         }
-        if( !args.every( isEffectFree ) ) return false;
+        if( irMeta( cur ).tracePoints?.length ) return false;
+        if( !args.every( a => isEffectFree( a, envBuiltins ) ) ) return false;
         if( cur instanceof IRNative )
         {
-            const arity = EFFECT_FREE_BUILTINS.get( cur.tag );
-            if( typeof arity === "number" && args.length <= arity ) return true;
+            const arity = BUILTIN_ARITY.get( cur.tag );
+            if( typeof arity === "number" )
+            {
+                // Under-saturated partial app of ANY builtin is pure; saturated is pure if total
+                if( args.length < arity ) return true;
+                if( args.length === arity && TOTAL_BUILTINS.has( cur.tag ) ) return true;
+            }
+            if( args.length === 1 && TOTAL_BUILTINS.has( cur.tag ) ) return true;
+        }
+        else if( cur instanceof IRVar && envBuiltins )
+        {
+            const info = envBuiltins.get( cur.name );
+            if( info )
+            {
+                if( args.length < info.remainingArity ) return true;
+                if( args.length === info.remainingArity && info.total ) return true;
+            }
+        }
+    }
+    if(
+        t instanceof IRCase
+        && t.continuations.length === 1
+        && t.constrTerm instanceof IRConstr
+        && Number( t.constrTerm.index ) === 0
+    ) {
+        const fields = Array.from( t.constrTerm.fields );
+        if( fields.every( f => isEffectFree( f, envBuiltins ) ) )
+        {
+            const head = t.continuations[0];
+            if( !irMeta( head ).tracePoints?.length )
+            {
+                if( head instanceof IRNative )
+                {
+                    const arity = BUILTIN_ARITY.get( head.tag );
+                    if( typeof arity === "number" )
+                    {
+                        if( fields.length < arity ) return true;
+                        if( fields.length === arity && TOTAL_BUILTINS.has( head.tag ) ) return true;
+                    }
+                }
+                else if( head instanceof IRVar && envBuiltins )
+                {
+                    const info = envBuiltins.get( head.name );
+                    if( info )
+                    {
+                        if( fields.length < info.remainingArity ) return true;
+                        if( fields.length === info.remainingArity && info.total ) return true;
+                    }
+                }
+            }
         }
     }
     return false;
