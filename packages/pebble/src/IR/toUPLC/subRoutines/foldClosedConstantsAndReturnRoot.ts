@@ -501,11 +501,91 @@ function replaceVarZeroWithConstAndUnshift( node: UPLCTerm, constVal: UPLCConst,
  */
 export function foldClosedConstantsAndReturnRoot(
     root: UPLCTerm,
-    _options?: FoldClosedConstantsOptions,
+    options?: FoldClosedConstantsOptions,
 ): UPLCTerm
 {
+    const extraByteBudget = options?.extraByteBudget ?? 0;
+    const unlimitedSize = extraByteBudget === Number.POSITIVE_INFINITY;
+    let remainingExtraBits = unlimitedSize
+        ? Number.POSITIVE_INFINITY
+        : Math.max( 0, extraByteBudget ) * 8;
+
     const topValues: ( CEKValueObj | undefined )[] = [];
     const dischargedTop: ( UPLCTerm | undefined )[] = [];
+
+    function findExactTopVar(
+        evaluated: { value: CEKValueObj },
+        localDepth: number,
+    ): UPLCVar | undefined
+    {
+        if( !( evaluated.value instanceof CEKConst ) && evaluated.value.tag !== 0 ) return undefined;
+        const targetVal = ( evaluated.value as CEKConst ).value;
+        const isBytes = targetVal instanceof Uint8Array;
+        const isInt = typeof targetVal === "bigint";
+        if( !isBytes && !isInt ) return undefined;
+
+        for( let idx = topValues.length - 1; idx >= 0; idx-- )
+        {
+            const tv = topValues[idx];
+            if( !tv || ( !( tv instanceof CEKConst ) && tv.tag !== 0 ) ) continue;
+            const prevVal = ( tv as CEKConst ).value;
+            const dbn = localDepth + ( topValues.length - 1 - idx );
+            if( isInt && typeof prevVal === "bigint" && prevVal === targetVal )
+            {
+                return new UPLCVar( dbn );
+            }
+            if( isBytes && prevVal instanceof Uint8Array && bytesEqual( prevVal, targetVal as Uint8Array ) )
+            {
+                return new UPLCVar( dbn );
+            }
+        }
+        return undefined;
+    }
+
+    function pickFoldedReplacement(
+        origTerm: UPLCTerm,
+        localDepth: number,
+        evaluated: { value: CEKValueObj; discharged: UPLCTerm; cpu: bigint; mem: bigint },
+    ): UPLCTerm | undefined
+    {
+        if( unlimitedSize )
+        {
+            // Never introduce runtime complement/slice derivations in unlimited-size mode,
+            // but DO reuse an identical constant already in scope (same 1 CEK step, 0 extra bytes).
+            const exactVar = findExactTopVar( evaluated, localDepth );
+            if( exactVar ) return exactVar;
+            return evaluated.discharged;
+        }
+        const oldBits = encodedUplcBitLength( origTerm );
+        const derived = tryDeriveFromTopScope( origTerm, localDepth, evaluated, topValues, oldBits );
+        const newBits = encodedUplcBitLength( evaluated.discharged );
+        if( newBits <= oldBits )
+        {
+            if( derived && encodedUplcBitLength( derived ) < newBits )
+            {
+                return derived;
+            }
+            return evaluated.discharged;
+        }
+        if( remainingExtraBits > 0 && newBits <= oldBits + remainingExtraBits )
+        {
+            // Prefer exact zero-cost variable sharing over duplicating a literal when available
+            const exactVar = findExactTopVar( evaluated, localDepth );
+            if( exactVar && encodedUplcBitLength( exactVar ) <= oldBits )
+            {
+                return exactVar;
+            }
+            // Under a finite byte budget, spend bytes only on high-ROI constants
+            // (skip multi-kilobyte `rep` masks that save very little runtime MEM per byte).
+            const extraBytes = ( newBits - oldBits ) / 8;
+            if( extraBytes <= 1024 && ( Number( evaluated.mem ) + 200 ) / Math.max( 1, extraBytes ) >= 4 )
+            {
+                remainingExtraBits -= ( newBits - oldBits );
+                return evaluated.discharged;
+            }
+        }
+        return derived;
+    }
 
     function foldBottomUp( term: UPLCTerm, localDepth: number ): UPLCTerm
     {
@@ -558,21 +638,8 @@ export function foldClosedConstantsAndReturnRoot(
             const evaluated = tryEvalClosed( closed );
             if( evaluated && isPureConstantValue( evaluated.value ) )
             {
-                const oldBits = encodedUplcBitLength( term );
-                const derived = tryDeriveFromTopScope( term, localDepth, evaluated, topValues, oldBits );
-                const newBits = encodedUplcBitLength( evaluated.discharged );
-                if( newBits <= oldBits )
-                {
-                    if( derived && encodedUplcBitLength( derived ) < newBits )
-                    {
-                        return derived;
-                    }
-                    return evaluated.discharged;
-                }
-                if( derived )
-                {
-                    return derived;
-                }
+                const replacement = pickFoldedReplacement( term, localDepth, evaluated );
+                if( replacement ) return replacement;
             }
         }
 
@@ -599,7 +666,7 @@ export function foldClosedConstantsAndReturnRoot(
             && node.func instanceof Lambda
         ) {
             const lam = node.func;
-            node.arg = foldBottomUp( node.arg, 0 );
+            node.arg = extraByteBudget > 0 ? walkTopSpine( node.arg ) : foldBottomUp( node.arg, 0 );
 
             let valObj: CEKValueObj | undefined;
             let disTerm: UPLCTerm | undefined;
@@ -613,11 +680,10 @@ export function foldClosedConstantsAndReturnRoot(
                 {
                     valObj = evaluated.value;
                     disTerm = evaluated.discharged;
-                    if( isPureConstantValue( evaluated.value ) )
+                    if( isPureConstantValue( evaluated.value ) && !( node.arg instanceof UPLCConst ) )
                     {
-                        const oldBits = encodedUplcBitLength( node.arg );
-                        const derived = tryDeriveFromTopScope( node.arg, 0, evaluated, topValues, oldBits );
-                        if( derived ) node.arg = derived;
+                        const replacement = pickFoldedReplacement( node.arg, 0, evaluated );
+                        if( replacement ) node.arg = replacement;
                     }
                 }
             }
@@ -669,7 +735,7 @@ export function foldClosedConstantsAndReturnRoot(
                 const evals: Array<{ val: CEKValueObj | undefined; dis: UPLCTerm | undefined }> = [];
                 for( let i = 0; i < constr.terms.length; i++ )
                 {
-                    constr.terms[i] = foldBottomUp( constr.terms[i], 0 );
+                    constr.terms[i] = extraByteBudget > 0 ? walkTopSpine( constr.terms[i] ) : foldBottomUp( constr.terms[i], 0 );
                     let valObj: CEKValueObj | undefined;
                     let disTerm: UPLCTerm | undefined;
                     if( canCloseWithTopValues( constr.terms[i], 0, topValues ) )
@@ -682,11 +748,10 @@ export function foldClosedConstantsAndReturnRoot(
                         {
                             valObj = evaluated.value;
                             disTerm = evaluated.discharged;
-                            if( isPureConstantValue( evaluated.value ) )
+                            if( isPureConstantValue( evaluated.value ) && !( constr.terms[i] instanceof UPLCConst ) )
                             {
-                                const oldBits = encodedUplcBitLength( constr.terms[i] );
-                                const derived = tryDeriveFromTopScope( constr.terms[i], 0, evaluated, topValues, oldBits );
-                                if( derived ) constr.terms[i] = derived;
+                                const replacement = pickFoldedReplacement( constr.terms[i], 0, evaluated );
+                                if( replacement ) constr.terms[i] = replacement;
                             }
                         }
                     }

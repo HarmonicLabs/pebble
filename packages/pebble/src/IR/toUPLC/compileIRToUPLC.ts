@@ -510,7 +510,9 @@ export function compileIRToUPLC(
     let uplc = ToUplcCtx.root( marks ).convert( term );
     if( options.uplcOptimizations?.foldClosedConstants === true )
     {
-        uplc = foldClosedConstantsAndReturnRoot( uplc );
+        uplc = foldClosedConstantsAndReturnRoot( uplc, {
+            extraByteBudget: options.uplcOptimizations.foldClosedConstantsExtraByteBudget,
+        });
     }
 
     if( !isClosedTerm( uplc ) ) {

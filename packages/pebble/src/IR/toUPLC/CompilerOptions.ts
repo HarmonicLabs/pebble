@@ -27,6 +27,13 @@ export interface CompilerUplcOptimizations {
      **/
     foldClosedConstants?: boolean;
     /**
+     * Extra flat byte budget allowed when `foldClosedConstants` replaces a
+     * closed expression with its evaluated constant literal (`default: 0`,
+     * never grow script size; set to `Infinity` to precompute all closed
+     * constants for minimum CPU/MEM regardless of script size).
+     **/
+    foldClosedConstantsExtraByteBudget?: number;
+    /**
      * Factor cold-site 2nd/3rd-argument builtin applications and run
      * cross-spine cold pure-subexpression CSE (`default: false`).
      **/
@@ -45,6 +52,7 @@ export const productionUplcOptimizations: CompilerUplcOptimizations = Object.fre
     simplifyWrappedPartialFuncApps: true,
     removeForceDelay: true,
     foldClosedConstants: false,
+    foldClosedConstantsExtraByteBudget: 0,
     factorColdBuiltinArgs: false,
     optimizeBindingLayout: false
 });
@@ -55,6 +63,7 @@ export const debugUplcOptimizations: CompilerUplcOptimizations = Object.freeze({
     simplifyWrappedPartialFuncApps: false,
     removeForceDelay: true,
     foldClosedConstants: false,
+    foldClosedConstantsExtraByteBudget: 0,
     factorColdBuiltinArgs: false,
     optimizeBindingLayout: false
 });
@@ -87,6 +96,7 @@ export function completeUplcOptimizations(
         simplifyWrappedPartialFuncApps: options.simplifyWrappedPartialFuncApps ?? complete.simplifyWrappedPartialFuncApps,
         removeForceDelay: options.removeForceDelay ?? complete.removeForceDelay,
         foldClosedConstants: options.foldClosedConstants ?? complete.foldClosedConstants,
+        foldClosedConstantsExtraByteBudget: options.foldClosedConstantsExtraByteBudget ?? complete.foldClosedConstantsExtraByteBudget,
         factorColdBuiltinArgs: options.factorColdBuiltinArgs ?? complete.factorColdBuiltinArgs,
         optimizeBindingLayout: options.optimizeBindingLayout ?? complete.optimizeBindingLayout
     };
