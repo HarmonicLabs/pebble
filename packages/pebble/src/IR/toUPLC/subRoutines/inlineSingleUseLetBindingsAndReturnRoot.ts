@@ -159,6 +159,7 @@ export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
     {
         didChange = false;
         const envBuiltins = collectEnvBuiltins( term );
+        const entryLambdas = collectEntryLambdas( term );
         const stack: IRTerm[] = [ term ];
         outer: while( stack.length > 0 )
         {
@@ -193,7 +194,43 @@ export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
                 }
 
                 const pureVal = isEffectFree( value, envBuiltins );
-                const stats = countVarUses( fn.body, p, pureVal );
+                const isPartialBi = isUnderSaturatedBuiltinApp( value, envBuiltins );
+                const stats = countVarUses( fn.body, p, pureVal, isPartialBi ? entryLambdas : undefined );
+
+                // ANF let-associativity for single-use medium closures with local preambles:
+                //   ((λf. body) ((λpre. rhs) e))  -->  ((λpre. ((λf. body) rhs)) e)
+                // Preserves exact CBV evaluation order (`e` then `rhs` then `body`), even
+                // for impure/partial `e`! Floating the preamble out exposes `rhs` directly
+                // (a bare `IRFunc`) so single-use function inlining and cross-function CSE
+                // fire while keeping `e` evaluated once at its original outer scope.
+                if(
+                    stats.count === 1
+                    && value instanceof IRApp
+                    && value.fn instanceof IRFunc
+                    && value.fn.params.length === 1
+                    && !( irMeta( t ).tracePoints?.length )
+                    && !( irMeta( fn ).tracePoints?.length )
+                    && !( irMeta( value ).tracePoints?.length )
+                    && !( irMeta( value.fn ).tracePoints?.length )
+                    && value.fn.params[0] !== p
+                    && !containsFreeVar( fn.body, value.fn.params[0] )
+                    && isInlinableClosureAfterLetPreamble( value.fn.body )
+                ) {
+                    const preParam = value.fn.params[0];
+                    const preArg = value.arg;
+                    const innerRhs = value.fn.body;
+                    const lifted = new IRApp(
+                        new IRFunc(
+                            [ preParam ],
+                            new IRApp( new IRFunc( [ p ], fn.body ), innerRhs )
+                        ),
+                        preArg
+                    );
+                    term = replaceWithBody( term, t, lifted );
+                    didChange = true;
+                    stack.push( lifted );
+                    continue;
+                }
 
                 if( stats.count === 0 )
                 {
@@ -206,18 +243,22 @@ export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
                 }
                 if( stats.count === 1 && !stats.trapped )
                 {
-                    substituteInTracePoints( fn.body, p, value );
-                    substituteVar( fn.body, p, value );
-                    term = replaceWithBody( term, t, fn.body );
-                    didChange = true;
-                    stack.push( fn.body );
-                    continue;
+                    if( !( stats.directCall && stats.useDepth >= 16 && isDirectLargeFunc( value ) ) )
+                    {
+                        substituteInTracePoints( fn.body, p, value );
+                        substituteVar( fn.body, p, value );
+                        term = replaceWithBody( term, t, fn.body );
+                        didChange = true;
+                        stack.push( fn.body );
+                        continue;
+                    }
                 }
                 if(
                     stats.count === 1
                     && stats.trapped
                     && isSyntacticValue( value )
                     && !containsFreeVar( value, p )
+                    && !( stats.directCall && stats.useDepth >= 16 && isDirectLargeFunc( value ) )
                 ) {
                     substituteInTracePoints( fn.body, p, value );
                     substituteVar( fn.body, p, value );
@@ -305,7 +346,8 @@ export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
                     else
                     {
                         const pureVal = isEffectFree( value, envBuiltins );
-                        const stats = countVarUses( fn.body, p, pureVal && !isUnderOuterLambda );
+                        const isPartialBi = isUnderSaturatedBuiltinApp( value, envBuiltins );
+                        const stats = countVarUses( fn.body, p, pureVal && !isUnderOuterLambda, isPartialBi ? entryLambdas : undefined );
                         if(
                             stats.count === 0
                             && ( fields.length === 1 || pureVal )
@@ -319,6 +361,7 @@ export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
                             && !isUnderOuterLambda
                             && ( fields.length === 1 || pureVal )
                             && !containsAnyFreeVar( value, fn.params )
+                            && !( stats.directCall && stats.useDepth >= 16 && isDirectLargeFunc( value ) )
                         ) {
                             canReduce = true;
                             substSingle = true;
@@ -328,6 +371,7 @@ export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
                             && ( stats.trapped || isUnderOuterLambda )
                             && isSyntacticValue( value )
                             && !containsAnyFreeVar( value, fn.params )
+                            && !( stats.directCall && stats.useDepth >= 16 && isDirectLargeFunc( value ) )
                         ) {
                             canReduce = true;
                             substSingle = true;
@@ -385,6 +429,174 @@ export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
                     break;
                 }
                 if( reduced ) continue;
+            }
+            else if(
+                t instanceof IRCase
+                && !( irMeta( t ).tracePoints?.length )
+            ) {
+                // Rule A1: Lift single `let` out of `IRCase.constrTerm`:
+                //   case ((λp. scrut) val) of cs  -->  (λp. case scrut of cs) val
+                // Preserves exact CBV evaluation order (`val` then `scrut` then dispatch).
+                if(
+                    t.constrTerm instanceof IRApp
+                    && t.constrTerm.fn instanceof IRFunc
+                    && t.constrTerm.fn.params.length === 1
+                    && !( irMeta( t.constrTerm ).tracePoints?.length )
+                    && !( irMeta( t.constrTerm.fn ).tracePoints?.length )
+                ) {
+                    const p = t.constrTerm.fn.params[0];
+                    const scrutBody = t.constrTerm.fn.body;
+                    const val = t.constrTerm.arg;
+                    let captured = false;
+                    for( let i = 0; i < t.continuations.length; i++ )
+                    {
+                        if( containsFreeVar( t.continuations[i], p ) ) { captured = true; break; }
+                    }
+                    if( !captured )
+                    {
+                        const lifted = new IRApp(
+                            new IRFunc( [ p ], new IRCase( scrutBody, t.continuations ) ),
+                            val
+                        );
+                        term = replaceWithBody( term, t, lifted );
+                        didChange = true;
+                        stack.push( lifted );
+                        continue;
+                    }
+                }
+                // Rule A2: Lift `Case(Constr 0)` multi-let out of `IRCase.constrTerm`:
+                //   case (case (constr 0 fs) [\ps -> scrut]) of cs
+                //     -->  case (constr 0 fs) [\ps -> case scrut of cs]
+                else if(
+                    t.constrTerm instanceof IRCase
+                    && t.constrTerm.constrTerm instanceof IRConstr
+                    && Number( t.constrTerm.constrTerm.index ) === 0
+                    && t.constrTerm.continuations.length === 1
+                    && t.constrTerm.continuations[0] instanceof IRFunc
+                    && !( irMeta( t.constrTerm ).tracePoints?.length )
+                ) {
+                    const innerFn = t.constrTerm.continuations[0] as IRFunc;
+                    let captured = false;
+                    for( let i = 0; i < t.continuations.length; i++ )
+                    {
+                        if( containsAnyFreeVar( t.continuations[i], innerFn.params ) ) { captured = true; break; }
+                    }
+                    if( !captured )
+                    {
+                        const lifted = new IRCase(
+                            t.constrTerm.constrTerm,
+                            [ new IRFunc( innerFn.params, new IRCase( innerFn.body, t.continuations ) ) ]
+                        );
+                        term = replaceWithBody( term, t, lifted );
+                        didChange = true;
+                        stack.push( lifted );
+                        continue;
+                    }
+                }
+                // Rule B: Push a let-preamble around a single-branch `Case(Constr 0)` continuation
+                // inside its lambda so `Case(Constr 0, [IRFunc])` can beta-reduce:
+                //   case (constr 0 fs) [(λv. \ps -> body) val]
+                //     -->  case (constr 0 fs) [\ps -> (λv. body) val]
+                // Exact same CBV order: `fs` evaluated first, then `val`, then `body`!
+                else if(
+                    t.continuations.length === 1
+                    && t.constrTerm instanceof IRConstr
+                    && Number( t.constrTerm.index ) === 0
+                ) {
+                    const cont = t.continuations[0];
+                    // Unwrap a preamble of one or more single-lets or Case(Constr 0) multi-lets
+                    // wrapping an `IRFunc` continuation, pushing them inside the `IRFunc` body.
+                    type PreambleStep =
+                        | { kind: "let"; param: symbol; val: IRTerm }
+                        | { kind: "multi"; constr: IRConstr; params: symbol[] };
+                    const steps: PreambleStep[] = [];
+                    let inner: IRTerm = cont;
+                    while( true )
+                    {
+                        if(
+                            inner instanceof IRApp
+                            && inner.fn instanceof IRFunc
+                            && inner.fn.params.length === 1
+                            && !( irMeta( inner ).tracePoints?.length )
+                            && !( irMeta( inner.fn ).tracePoints?.length )
+                        ) {
+                            steps.push({ kind: "let", param: inner.fn.params[0], val: inner.arg });
+                            inner = inner.fn.body;
+                            continue;
+                        }
+                        if(
+                            inner instanceof IRCase
+                            && inner.constrTerm instanceof IRConstr
+                            && Number( inner.constrTerm.index ) === 0
+                            && inner.continuations.length === 1
+                            && inner.continuations[0] instanceof IRFunc
+                            && !( irMeta( inner ).tracePoints?.length )
+                        ) {
+                            const preFn = inner.continuations[0] as IRFunc;
+                            steps.push({ kind: "multi", constr: inner.constrTerm, params: preFn.params });
+                            inner = preFn.body;
+                            continue;
+                        }
+                        break;
+                    }
+                    if( steps.length > 0 && inner instanceof IRFunc )
+                    {
+                        const innerFn = inner;
+                        let clash = false;
+                        for( const st of steps )
+                        {
+                            if( st.kind === "let" )
+                            {
+                                if( innerFn.params.includes( st.param ) || containsAnyFreeVar( st.val, innerFn.params ) )
+                                {
+                                    clash = true;
+                                    break;
+                                }
+                            }
+                            else
+                            {
+                                if( st.params.some( p => innerFn.params.includes( p ) ) )
+                                {
+                                    clash = true;
+                                    break;
+                                }
+                                for( let i = 0; i < st.constr.fields.length; i++ )
+                                {
+                                    if( containsAnyFreeVar( st.constr.fields[i], innerFn.params ) )
+                                    {
+                                        clash = true;
+                                        break;
+                                    }
+                                }
+                                if( clash ) break;
+                            }
+                        }
+                        if( !clash )
+                        {
+                            let newBody: IRTerm = innerFn.body;
+                            for( let i = steps.length - 1; i >= 0; i-- )
+                            {
+                                const st = steps[i];
+                                if( st.kind === "let" )
+                                {
+                                    newBody = new IRApp( new IRFunc( [ st.param ], newBody ), st.val );
+                                }
+                                else
+                                {
+                                    newBody = new IRCase( st.constr, [ new IRFunc( st.params, newBody ) ] );
+                                }
+                            }
+                            const pushed = new IRCase(
+                                t.constrTerm,
+                                [ new IRFunc( innerFn.params, newBody ) ]
+                            );
+                            term = replaceWithBody( term, t, pushed );
+                            didChange = true;
+                            stack.push( pushed );
+                            continue;
+                        }
+                    }
+                }
             }
 
             stack.push( ...t.children() );
@@ -586,31 +798,159 @@ type UseStats = {
     /** when count === 1, whether that use is trapped inside a nested
      *  closure (IRFunc-non-case-cont or IRRecursive) within `body`. */
     trapped: boolean;
+    /** when count === 1, number of binders crossed between `body` root and the use site. */
+    useDepth: number;
+    /** when count === 1, whether the variable is in direct callee position (not passed as an arg). */
+    directCall: boolean;
 };
+
+function isInlinableClosureAfterLetPreamble( t: IRTerm ): boolean
+{
+    let cur: IRTerm = t;
+    let depth = 0;
+    while( cur instanceof IRApp && cur.fn instanceof IRFunc && cur.fn.params.length === 1 && depth < 64 )
+    {
+        cur = cur.fn.body;
+        depth++;
+    }
+    while( cur instanceof IRHoisted || cur instanceof IRLetted )
+    {
+        cur = cur instanceof IRHoisted ? cur.hoisted : cur.value;
+    }
+    return cur instanceof IRFunc && !isDirectLargeFunc( cur );
+}
+
+function isDirectLargeFunc( t: IRTerm ): boolean
+{
+    let cur: IRTerm = t;
+    while( cur instanceof IRHoisted || cur instanceof IRLetted )
+    {
+        cur = cur instanceof IRHoisted ? cur.hoisted : cur.value;
+    }
+    if( !( cur instanceof IRFunc ) ) return false;
+    let n = 0;
+    const st: IRTerm[] = [ cur ];
+    while( st.length > 0 )
+    {
+        const x = st.pop()!;
+        n++;
+        if( n >= 700 ) return true;
+        for( const c of x.children() ) st.push( c );
+    }
+    return false;
+}
 
 /** Count IRVar(p) references in `body` accurately. Caps at 2 — we
  * only care about 0/1/many — but ALWAYS walks the whole tree, so we
  * correctly distinguish "1 trapped use" from "1 trapped + 1 more".
  */
-function countVarUses( body: IRTerm, p: symbol, allowImmediateApp: boolean = false ): UseStats
+function collectEntryLambdas( root: IRTerm ): Set<IRTerm>
+{
+    const entry = new Set<IRTerm>();
+    let cur: IRTerm | undefined = root;
+    while( cur )
+    {
+        if( cur instanceof IRFunc )
+        {
+            entry.add( cur );
+            cur = cur.body;
+            continue;
+        }
+        if( cur instanceof IRApp )
+        {
+            let head: IRTerm = cur;
+            let nApps = 0;
+            while( head instanceof IRApp )
+            {
+                head = head.fn;
+                nApps++;
+            }
+            if( head instanceof IRFunc )
+            {
+                if( nApps < head.params.length ) entry.add( head );
+                cur = head.body;
+                continue;
+            }
+        }
+        if(
+            cur instanceof IRCase
+            && cur.continuations.length === 1
+            && cur.continuations[0] instanceof IRFunc
+        ) {
+            cur = cur.continuations[0].body;
+            continue;
+        }
+        break;
+    }
+    return entry;
+}
+
+function isUnderSaturatedBuiltinApp(
+    t: IRTerm,
+    envBuiltins: ReadonlyMap<symbol, EnvBuiltinInfo>
+): boolean
+{
+    if( irMeta( t ).tracePoints?.length ) return false;
+    if( !( t instanceof IRApp ) ) return false;
+    const args: IRTerm[] = [];
+    let cur: IRTerm = t;
+    while( cur instanceof IRApp )
+    {
+        if( irMeta( cur ).tracePoints?.length ) return false;
+        const a = cur.arg;
+        if( irMeta( a ).tracePoints?.length ) return false;
+        if( !( a instanceof IRConst || a instanceof IRVar ) ) return false;
+        args.push( a );
+        cur = cur.fn;
+    }
+    if( irMeta( cur ).tracePoints?.length ) return false;
+    if( cur instanceof IRNative )
+    {
+        const arity = BUILTIN_ARITY.get( cur.tag );
+        return typeof arity === "number" && args.length < arity;
+    }
+    if( cur instanceof IRVar )
+    {
+        const info = envBuiltins.get( cur.name );
+        return info !== undefined && args.length < info.remainingArity;
+    }
+    return false;
+}
+
+function countVarUses(
+    body: IRTerm,
+    p: symbol,
+    allowImmediateApp: boolean = false,
+    transparentFuncs?: ReadonlySet<IRTerm>
+): UseStats
 {
     let count = 0;
     let firstUseTrapped = false;
+    let firstUseDepth = 0;
+    let firstDirectCall = false;
 
-    type Frame = { node: IRTerm; trapped: boolean };
-    const stack: Frame[] = [ { node: body, trapped: false } ];
+    type Frame = { node: IRTerm; trapped: boolean; depth: number };
+    const stack: Frame[] = [ { node: body, trapped: false, depth: 0 } ];
 
     while( stack.length > 0 )
     {
-        const { node: t, trapped } = stack.pop()!;
+        const { node: t, trapped, depth } = stack.pop()!;
 
         if( t instanceof IRVar )
         {
             if( t.name === p )
             {
-                if( count === 0 ) firstUseTrapped = trapped;
+                if( count === 0 )
+                {
+                    firstUseTrapped = trapped;
+                    firstUseDepth = depth;
+                    const par = t.parent;
+                    firstDirectCall =
+                        ( par instanceof IRApp && par.fn === t )
+                        || ( par instanceof IRCase && par.continuations.length === 1 && par.continuations[0] === t );
+                }
                 count++;
-                if( count >= 2 ) return { count: 2, trapped: false };
+                if( count >= 2 ) return { count: 2, trapped: false, useDepth: 0, directCall: false };
             }
             continue;
         }
@@ -620,13 +960,13 @@ function countVarUses( body: IRTerm, p: symbol, allowImmediateApp: boolean = fal
         if( t instanceof IRFunc && t.params.includes( p ) ) continue;
         if( t instanceof IRRecursive && t.name === p ) continue;
 
-        // Determine the trap state for descending into this node:
-        //   - IRRecursive always traps (loop introduces multi-eval).
-        //   - IRFunc traps EXCEPT when it's a direct case continuation
-        //     (`IRCase(_, […, this IRFunc, …])`): the case dispatches
-        //     it at most once per case eval, so it's transparent.
         let childTrapped = trapped;
-        if( t instanceof IRRecursive ) childTrapped = true;
+        let childDepth = depth;
+        if( t instanceof IRRecursive )
+        {
+            childTrapped = true;
+            childDepth = depth + 1;
+        }
         else if( t instanceof IRFunc )
         {
             const parent = t.parent;
@@ -638,12 +978,14 @@ function countVarUses( body: IRTerm, p: symbol, allowImmediateApp: boolean = fal
                 && parent instanceof IRApp
                 && parent.fn === t
                 && t.params.length === 1;
-            if( !isCaseContinuation && !isImmediateApp ) childTrapped = true;
+            const isTransparentEntry = transparentFuncs !== undefined && transparentFuncs.has( t );
+            if( !isCaseContinuation && !isImmediateApp && !isTransparentEntry ) childTrapped = true;
+            childDepth = depth + t.params.length;
         }
 
-        for( const c of t.children() ) stack.push( { node: c, trapped: childTrapped } );
+        for( const c of t.children() ) stack.push( { node: c, trapped: childTrapped, depth: childDepth } );
     }
-    return { count: count as 0 | 1, trapped: firstUseTrapped };
+    return { count: count as 0 | 1, trapped: firstUseTrapped, useDepth: firstUseDepth, directCall: firstDirectCall };
 }
 
 /**

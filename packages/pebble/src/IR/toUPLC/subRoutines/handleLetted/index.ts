@@ -1,5 +1,6 @@
 import { IRApp } from "../../../IRNodes/IRApp";
 import { IRCase } from "../../../IRNodes/IRCase";
+import { IRConstr } from "../../../IRNodes/IRConstr";
 import { IRFunc } from "../../../IRNodes/IRFunc";
 import { getSortedLettedSet, getLettedTerms, IRLetted } from "../../../IRNodes/IRLetted";
 import { IRVar } from "../../../IRNodes/IRVar";
@@ -17,7 +18,7 @@ import { isIRTerm } from "../../../utils/isIRTerm";
 import { markRecursiveHoistsAsForced } from "../markRecursiveHoistsAsForced";
 import { IRConst } from "../../../IRNodes/IRConst";
 import { IRError } from "../../../IRNodes/IRError";
-import { equalIrHash, irHashToHex } from "../../../IRHash";
+import { equalIrHash, IRHash, irHashToHex } from "../../../IRHash";
 import { sanifyTree } from "../sanifyTree";
 import { compileWork } from "../../_internal/compileWorkCounters";
 import { IRRecursive } from "../../../IRNodes/IRRecursive";
@@ -281,56 +282,18 @@ export function handleLettedAndReturnRoot( term: IRTerm ): IRTerm
 
         const minScope = findHighestRecursiveParent( letted, maxScope );
         
-        // two FULL-TREE walks per placed binding (`sanifyTree` + the
+        // two walks per placed binding (`sanifyTreeShallow` + the direct
         // same-hash search below); counted so tests can assert the pass
-        // does not regain per-binding rescans it had eliminated
+        // does not regain per-binding rescans it had eliminated.
+        // Neither walk needs to descend into another `IRLetted`'s `.value`
+        // (entry `sanifyTree(term)` already fixed internal pointers and any
+        // nested `IRLetted` is excluded anyway until its container is placed).
         compileWork.placementScans += 2;
-        sanifyTree( maxScope );
+        sanifyTreeSkipLettedValues( maxScope );
         const lettedHash = letted.hash;
 
-        // collect references GLOBALLY: `maxScope` stops at the first
-        // enclosing binder of a free var OR the first IRDelayed — loop
-        // continuations are delayed, so a value used in two sequential
-        // loop tails split into singleton groups that each got INLINED
-        // (measured: 226 such inlines in the masterpiece contract,
-        // re-running whole decode chains and sha256 calls per use).
-        // Placement safety does not need the pre-filter: the climb stops
-        // at free-var binders and case-branch edges, and PARTIAL values
-        // fall back to per-reference inlining unless a spine witness
-        // proves evaluation-order neutrality.
-        const sameLettedRefs = ( findAllNoHoisted(
-            // search from the ANCHOR, not the whole program: an identical
-            // hash implies identical free-var SYMBOLS, and those are bound
-            // by the same binder chain — every same-hash reference lives
-            // under `maxScope` (for closed values `maxScope === term`
-            // anyway). A per-letted whole-program walk made handleLetted
-            // sharply quadratic on large validators (measured 26% of a
-            // near-hour export); if a reference ever escaped the anchor it
-            // would simply be processed in a later round on its own.
-            maxScope,
-            node =>
-                node instanceof IRLetted &&
-                equalIrHash( node.hash, lettedHash )
-        ) as IRLetted[] )
-        .filter( ref => {
-            // EXCLUDE instances nested inside ANOTHER letted's VALUE: not
-            // attached to their final position yet — replacing them with a
-            // variable can leave them outside the binder's scope once the
-            // containing value is placed. They surface as ordinary tree
-            // references after their container is placed (late singletons
-            // under the already-placed binder are caught by
-            // `refUnderBinderOf`).
-            let t: IRTerm | undefined = ( ref as IRTerm ).parent as IRTerm | undefined;
-            while( t )
-            {
-                if( t instanceof IRLetted ) return false;
-                t = t.parent as IRTerm | undefined;
-            }
-            // and only share among refs whose free vars resolve to the
-            // SAME binder instances (same anchor): refs under sibling
-            // duplicated binders have no common scope to bind in.
-            return anchorOf( ref as IRTerm ) === myAnchor;
-        });
+        const sameLettedRefs = findDirectLettedByHash( maxScope, lettedHash )
+        .filter( ref => anchorOf( ref as IRTerm ) === myAnchor );
 
         // console.log("sameLettedRefs", sameLettedRefs.length );
 
@@ -380,10 +343,15 @@ export function handleLettedAndReturnRoot( term: IRTerm ): IRTerm
 
         let lca: IRTerm | undefined = minScope ?? sameLettedRefs[0];
 
-        // const forceHoist = false && sameLettedRefs.some( letted => letted.meta.forceHoist === true );
-    
-        for( let j = 1; j < sameLettedRefs.length; j++ )
+        // When `minScope` is present (because the popped `letted` sits inside an
+        // `IRRecursive`), `lca` starts at `minScope`, NOT `sameLettedRefs[0]`.
+        // Starting the loop at `j = 1` skipped `sameLettedRefs[0]` whenever it
+        // lay outside `minScope`, leaving `sameLettedRefs[0]` replaced by an
+        // unbound `IRVar`!
+        const lcaStart = minScope ? 0 : 1;
+        for( let j = lcaStart; j < sameLettedRefs.length; j++ )
         {
+            if( lca === maxScope ) break;
             const prevLca: IRTerm = lca; 
             lca = lowestCommonAncestor( lca, sameLettedRefs[j], maxScope );
             if( !isIRTerm( lca ) )
@@ -1336,4 +1304,97 @@ function removeShadowedLettedRebindings( root: IRTerm ): IRTerm
     if( process.env.PEBBLE_DBG_ALL || process.env.PEBBLE_DBG_SHADOW )
         console.error( "[shadowed-rebindings-removed]", __shadowedRemoved );
     return root;
+}
+
+/**
+ * Repairs `parent` pointers across the active tree skeleton while deliberately
+ * NOT descending into `IRLetted.value` or `IRHoisted.hoisted`. Entry
+ * `sanifyTree(term)` already sanifies every nested value once; skipping them
+ * inside the per-letted loop eliminates exponential rescans on deep DAGs of
+ * cloned `IRLetted`s while remaining 100% identical for all reachable parents.
+ */
+function sanifyTreeSkipLettedValues( root: IRTerm ): void
+{
+    const stack: IRTerm[] = [ root ];
+    while( stack.length > 0 )
+    {
+        const ir = stack.pop()!;
+        if( ir instanceof IRApp )
+        {
+            if( ir.fn.parent !== ir ) ir.fn = ir.fn.clone();
+            else stack.push( ir.fn );
+            if( ir.arg.parent !== ir ) ir.arg = ir.arg.clone();
+            else stack.push( ir.arg );
+        }
+        else if( ir instanceof IRFunc || ir instanceof IRRecursive )
+        {
+            if( ir.body.parent !== ir ) ir.body = ir.body.clone();
+            else stack.push( ir.body );
+        }
+        else if( ir instanceof IRLetted )
+        {
+            if( ir.value.parent !== ir ) ir.value = ir.value.clone();
+        }
+        else if( ir instanceof IRHoisted )
+        {
+            if( ir.hoisted.parent !== ir ) ir.hoisted = ir.hoisted.clone();
+        }
+        else if( ir instanceof IRDelayed )
+        {
+            if( ir.delayed.parent !== ir ) ir.delayed = ir.delayed.clone();
+            else stack.push( ir.delayed );
+        }
+        else if( ir instanceof IRForced_ )
+        {
+            if( ir.forced.parent !== ir ) ir.forced = ir.forced.clone();
+            else stack.push( ir.forced );
+        }
+        else if( ir instanceof IRConstr )
+        {
+            for( let i = 0; i < ir.fields.length; i++ )
+            {
+                const field: IRTerm = ir.fields[i];
+                if( field.parent !== ir ) ir.fields[i] = field.clone();
+                else stack.push( ir.fields[i] );
+            }
+        }
+        else if( ir instanceof IRCase )
+        {
+            if( ir.constrTerm.parent !== ir ) ir.constrTerm = ir.constrTerm.clone();
+            else stack.push( ir.constrTerm );
+            for( let i = 0; i < ir.continuations.length; i++ )
+            {
+                const cont: IRTerm = ir.continuations[i];
+                if( cont.parent !== ir ) ir.continuations[i] = cont.clone();
+                else stack.push( ir.continuations[i] );
+            }
+        }
+    }
+}
+
+/**
+ * Finds all direct (non-nested) `IRLetted` occurrences under `root` whose hash
+ * equals `targetHash`, without ever descending into `IRLetted.value` or
+ * `IRHoisted.hoisted`.
+ */
+function findDirectLettedByHash( root: IRTerm, targetHash: IRHash ): IRLetted[]
+{
+    const found: IRLetted[] = [];
+    const stack: IRTerm[] = [ root ];
+    while( stack.length > 0 )
+    {
+        const node = stack.pop()!;
+        if( node instanceof IRHoisted ) continue;
+        if( node instanceof IRLetted )
+        {
+            if( equalIrHash( node.hash, targetHash ) ) found.push( node );
+            continue;
+        }
+        const children = node.children();
+        for( let i = children.length - 1; i >= 0; i-- )
+        {
+            stack.push( children[i] );
+        }
+    }
+    return found;
 }

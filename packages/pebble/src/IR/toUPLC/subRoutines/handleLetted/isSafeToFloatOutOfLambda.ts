@@ -179,10 +179,15 @@ function comptimeInt( term: IRTerm ): bigint | undefined {
  * re-evaluated per call — the BUG 16 / BUG 24 compute-once regressions.
  */
 export function isSafeToEagerlyEvaluate( term: IRTerm ): boolean {
-    const stack: IRTerm[] = [ term ];
+    const emptyEnv: ReadonlyMap<symbol, IRTerm> = new Map();
+    const stack: Array<{ term: IRTerm; env: ReadonlyMap<symbol, IRTerm>; depth: number }> = [
+        { term, env: emptyEnv, depth: 0 }
+    ];
     while( stack.length > 0 )
     {
-        let t = unwrapValueLike( stack.pop()! );
+        const frame = stack.pop()!;
+        const { env, depth } = frame;
+        let t = unwrapValueLike( frame.term );
 
         if(
             t instanceof IRConst
@@ -199,48 +204,80 @@ export function isSafeToEagerlyEvaluate( term: IRTerm ): boolean {
             const inner = unwrapValueLike( t.forced );
             // pre-forced builtin value convention
             if( inner instanceof IRNative && isForcedNativeTag( inner.tag ) ) continue;
-            if( inner instanceof IRDelayed ) { stack.push( inner.delayed ); continue; }
+            if( inner instanceof IRDelayed ) { stack.push({ term: inner.delayed, env, depth }); continue; }
             return false; // forcing anything else: unknown
         }
 
-        if( t instanceof IRConstr ) { stack.push( ...t.children() ); continue; }
+        if( t instanceof IRConstr ) {
+            for( const c of t.children() ) stack.push({ term: c, env, depth });
+            continue;
+        }
 
         if( t instanceof IRCase ) {
+            // Multi-let `case (constr 0 f0..fk) [\p0..pk -> body]`: propagate param bindings
+            if(
+                t.constrTerm instanceof IRConstr
+                && Number( t.constrTerm.index ) === 0
+                && t.continuations.length === 1
+                && t.continuations[0] instanceof IRFunc
+                && depth < 16
+            ) {
+                const fn = t.continuations[0];
+                const fields = t.constrTerm.fields;
+                for( const f of fields ) stack.push({ term: f, env, depth });
+                const nextEnv = new Map( env );
+                const n = Math.min( fn.params.length, fields.length );
+                for( let i = 0; i < n; i++ ) nextEnv.set( fn.params[i], fields[i] );
+                if( fields.length >= fn.params.length ) {
+                    stack.push({ term: fn.body, env: nextEnv, depth: depth + 1 });
+                }
+                continue;
+            }
             // branch selection is unknown -> require everything safe
-            stack.push( ...t.children() );
+            for( const c of t.children() ) stack.push({ term: c, env, depth });
             continue;
         }
 
         if( t instanceof IRApp ) {
             const { head, args } = spineHead( t );
-            const h = unwrapValueLike( head );
+            // Resolve chained variable heads bound by enclosing beta-redexes
+            // (e.g. higher-order factory params like `roundFn` -> `k1Round` or bound partial builtins).
+            let h = unwrapValueLike( head );
+            const allArgs = args.slice();
+            let hops = 0;
+            while( h instanceof IRVar && env.has( h.name ) && hops < 8 ) {
+                hops++;
+                const resolved = unwrapValueLike( env.get( h.name )! );
+                if( resolved instanceof IRApp ) {
+                    const sub = spineHead( resolved );
+                    allArgs.unshift( ...sub.args );
+                    h = unwrapValueLike( sub.head );
+                } else {
+                    h = resolved;
+                }
+            }
             const hInner = h instanceof IRForced ? unwrapValueLike( h.forced ) : h;
             if( hInner instanceof IRNative ) {
                 if( hInner.tag < 0 ) return false; // custom natives may hide partial builtins
                 if( !TOTAL_NATIVE_TAGS.has( hInner.tag ) ) {
-                    // special case: replicateByte with comptime in-range args
-                    // (`comptimeInt` sees through letted consts and const
-                    // arithmetic, e.g. `replicateByte( LINE_LENGTH * 8, 255 )`)
-                    // integer division is total when the divisor is a
-                    // comptime non-zero constant (`CHUNK_SIZE / 2` — BUG 24)
                     if(
                         ( hInner.tag === IRNativeTag.divideInteger
                         || hInner.tag === IRNativeTag.quotientInteger
                         || hInner.tag === IRNativeTag.modInteger
                         || hInner.tag === IRNativeTag.remainderInteger
                         )
-                        && args.length === 2
+                        && allArgs.length === 2
                     ) {
-                        const d = comptimeInt( args[1] );
+                        const d = comptimeInt( allArgs[1] );
                         if( d !== undefined && d !== BigInt(0) ) {
-                            stack.push( args[0] );
+                            stack.push({ term: allArgs[0], env, depth });
                             continue;
                         }
                         return false;
                     }
-                    if( hInner.tag === IRNativeTag.replicateByte && args.length === 2 ) {
-                        const n = comptimeInt( args[0] );
-                        const w = n === undefined ? undefined : comptimeInt( args[1] );
+                    if( hInner.tag === IRNativeTag.replicateByte && allArgs.length === 2 ) {
+                        const n = comptimeInt( allArgs[0] );
+                        const w = n === undefined ? undefined : comptimeInt( allArgs[1] );
                         if(
                             n !== undefined && n >= BigInt(0) && n <= BigInt(8192)
                             && w !== undefined && w >= BigInt(0) && w <= BigInt(255)
@@ -249,18 +286,52 @@ export function isSafeToEagerlyEvaluate( term: IRTerm ): boolean {
                     // An under-saturated application of any builtin only constructs
                     // a partial-application value; the builtin itself does not run yet.
                     const partialArity = PARTIAL_NATIVE_ARITY.get( hInner.tag );
-                    if( typeof partialArity === "number" && args.length < partialArity ) {
-                        stack.push( ...args );
+                    if( typeof partialArity === "number" && allArgs.length < partialArity ) {
+                        for( const a of allArgs ) stack.push({ term: a, env, depth });
                         continue;
                     }
                     return false;
                 }
-                stack.push( ...args );
+                for( const a of allArgs ) stack.push({ term: a, env, depth });
                 continue;
             }
-            if( hInner instanceof IRFunc || hInner instanceof IRRecursive ) {
+            if( hInner instanceof IRFunc ) {
+                for( const a of allArgs ) stack.push({ term: a, env, depth });
+                if( allArgs.length < hInner.params.length ) {
+                    // Under-saturated function call: closure value only, body does not run.
+                    continue;
+                }
+                if( depth >= 16 ) return false;
+                let curFn: IRFunc = hInner;
+                let consumed = 0;
+                const nextEnv = new Map( env );
+                while( true ) {
+                    for( let i = 0; i < curFn.params.length; i++ ) {
+                        nextEnv.set( curFn.params[i], allArgs[ consumed + i ] );
+                    }
+                    consumed += curFn.params.length;
+                    if( consumed === allArgs.length ) {
+                        stack.push({ term: curFn.body, env: nextEnv, depth: depth + 1 });
+                        break;
+                    }
+                    const nextBody = unwrapValueLike( curFn.body );
+                    if( nextBody instanceof IRFunc ) {
+                        if( allArgs.length - consumed < nextBody.params.length ) {
+                            break;
+                        }
+                        curFn = nextBody;
+                    } else {
+                        // Conservative: extra args applied to non-literal function body
+                        stack.push({ term: curFn.body, env: nextEnv, depth: depth + 1 });
+                        break;
+                    }
+                }
+                continue;
+            }
+            if( hInner instanceof IRRecursive ) {
                 // beta redex: the body runs with the given args
-                stack.push( hInner instanceof IRFunc ? hInner.body : hInner.body, ...args );
+                stack.push({ term: hInner.body, env, depth: depth + 1 });
+                for( const a of allArgs ) stack.push({ term: a, env, depth });
                 continue;
             }
             return false; // unknown function (variable-headed application etc.)

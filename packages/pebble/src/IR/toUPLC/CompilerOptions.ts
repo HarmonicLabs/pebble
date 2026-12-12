@@ -26,6 +26,17 @@ export interface CompilerUplcOptimizations {
      * is smaller or equal in flat bit-length (`default: false`).
      **/
     foldClosedConstants?: boolean;
+    /**
+     * Factor cold-site 2nd/3rd-argument builtin applications and run
+     * cross-spine cold pure-subexpression CSE (`default: false`).
+     **/
+    factorColdBuiltinArgs?: boolean;
+    /**
+     * Re-scope and reorder bindings via dominator-tree placement, de Bruijn
+     * proximity search, `Case(Constr 0)` grouping, and `dbn >= 128` checkpoint
+     * aliasing (`default: false`).
+     **/
+    optimizeBindingLayout?: boolean;
 }
 
 export const productionUplcOptimizations: CompilerUplcOptimizations = Object.freeze({
@@ -33,7 +44,9 @@ export const productionUplcOptimizations: CompilerUplcOptimizations = Object.fre
     inlineSingleUse: true,
     simplifyWrappedPartialFuncApps: true,
     removeForceDelay: true,
-    foldClosedConstants: false
+    foldClosedConstants: false,
+    factorColdBuiltinArgs: false,
+    optimizeBindingLayout: false
 });
 
 export const debugUplcOptimizations: CompilerUplcOptimizations = Object.freeze({
@@ -41,7 +54,9 @@ export const debugUplcOptimizations: CompilerUplcOptimizations = Object.freeze({
     inlineSingleUse: false,
     simplifyWrappedPartialFuncApps: false,
     removeForceDelay: true,
-    foldClosedConstants: false
+    foldClosedConstants: false,
+    factorColdBuiltinArgs: false,
+    optimizeBindingLayout: false
 });
 
 export const defaultUplcOptimizations: CompilerUplcOptimizations = productionUplcOptimizations;
@@ -71,7 +86,9 @@ export function completeUplcOptimizations(
         inlineSingleUse: options.inlineSingleUse ?? complete.inlineSingleUse,
         simplifyWrappedPartialFuncApps: options.simplifyWrappedPartialFuncApps ?? complete.simplifyWrappedPartialFuncApps,
         removeForceDelay: options.removeForceDelay ?? complete.removeForceDelay,
-        foldClosedConstants: options.foldClosedConstants ?? complete.foldClosedConstants
+        foldClosedConstants: options.foldClosedConstants ?? complete.foldClosedConstants,
+        factorColdBuiltinArgs: options.factorColdBuiltinArgs ?? complete.factorColdBuiltinArgs,
+        optimizeBindingLayout: options.optimizeBindingLayout ?? complete.optimizeBindingLayout
     };
 }
 

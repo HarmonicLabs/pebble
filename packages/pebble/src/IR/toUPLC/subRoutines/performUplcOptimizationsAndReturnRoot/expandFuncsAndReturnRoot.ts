@@ -39,6 +39,11 @@ export function expandFuncsAndReturnRoot( root: IRTerm ): IRTerm
             // all good
             if( t.arity <= 1 ) continue;
 
+            // Keep multi-parameter IRCase continuations intact so downstream passes
+            // see the entire field-destructuring header as one once-run continuation
+            // rather than nested callable closures (`IRFunc.toUPLC` emits nested Lambdas).
+            if( t.parent instanceof IRCase && t.parent.constrTerm !== t ) continue;
+
             const expanded = getExpandedIRFunc( t.body, t.params );
 
             if( t.parent ) _modifyChildFromTo( t.parent, t, expanded );

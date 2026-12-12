@@ -22,22 +22,164 @@ import { getUnboundedVars } from "../handleLetted/groupByScope";
 import { prettyIRInline } from "../../../utils";
 import { hasTracePoints, subtreeHasTracePoints } from "../../_internal/builtinInfo";
 
+function collectEntryLambdas( root: IRTerm ): Set<IRTerm>
+{
+    const entry = new Set<IRTerm>();
+    let cur: IRTerm | undefined = root;
+    while( cur )
+    {
+        if( cur instanceof IRFunc )
+        {
+            entry.add( cur );
+            cur = cur.body;
+            continue;
+        }
+        if( cur instanceof IRApp )
+        {
+            const appTerms = getApplicationTerms( cur );
+            if( appTerms && appTerms.func instanceof IRFunc )
+            {
+                if( appTerms.args.length < appTerms.func.params.length )
+                {
+                    entry.add( appTerms.func );
+                }
+                cur = appTerms.func.body;
+                continue;
+            }
+        }
+        if(
+            cur instanceof IRCase
+            && cur.continuations.length === 1
+            && cur.continuations[0] instanceof IRFunc
+        ) {
+            cur = cur.continuations[0].body;
+            continue;
+        }
+        break;
+    }
+    return entry;
+}
+
+function countVarRefs( root: IRTerm ): Map<symbol, number>
+{
+    const counts = new Map<symbol, number>();
+    const stack: IRTerm[] = [ root ];
+    while( stack.length > 0 )
+    {
+        const t = stack.pop()!;
+        if( t instanceof IRVar )
+        {
+            counts.set( t.name, ( counts.get( t.name ) ?? 0 ) + 1 );
+            continue;
+        }
+        for( const c of t.children() ) stack.push( c );
+    }
+    return counts;
+}
+
+function findEnclosingLetBoundSymLocal( node: IRTerm ): symbol | undefined
+{
+    let cur: IRTerm = node;
+    while( true )
+    {
+        const p = cur.parent;
+        if( !p ) return undefined;
+        if( p instanceof IRApp && p.arg === cur && p.fn instanceof IRFunc && p.fn.params.length === 1 )
+        {
+            return p.fn.params[0];
+        }
+        if(
+            p instanceof IRConstr
+            && Number( p.index ) === 0
+            && p.parent instanceof IRCase
+            && p.parent.constrTerm === p
+            && p.parent.continuations.length === 1
+            && p.parent.continuations[0] instanceof IRFunc
+        ) {
+            const idx = Array.from( p.fields ).indexOf( cur );
+            const cont = p.parent.continuations[0];
+            if( idx >= 0 && idx < cont.params.length ) return cont.params[idx];
+            return undefined;
+        }
+        if( p instanceof IRFunc && p.body === cur )
+        {
+            const gp = p.parent;
+            if( gp instanceof IRApp && gp.fn === p ) { cur = gp; continue; }
+            if(
+                gp instanceof IRCase
+                && gp.constrTerm instanceof IRConstr
+                && Number( gp.constrTerm.index ) === 0
+                && gp.continuations.length === 1
+                && gp.continuations[0] === p
+            ) {
+                cur = gp;
+                continue;
+            }
+        }
+        return undefined;
+    }
+}
+
+function isNonEntryCallableLambda(
+    t: IRTerm,
+    entryLambdas: ReadonlySet<IRTerm>,
+    varRefCounts: ReadonlyMap<symbol, number>,
+    minCallCount: number = 2
+): boolean
+{
+    if( !( t instanceof IRFunc ) ) return false;
+    // Walk up any curried lambda chain (e.g. expanded multi-arg case continuation
+    // `\f0 -> \f1 -> ... -> body` or entry lambda `\pk -> \msg -> \sig -> body`),
+    // stopping before any enclosing `let`-binding lambda `((λv. ...) arg)` or case
+    // continuation so a closure with a local `let`-preamble isn't misclassified as
+    // a `let`-lambda itself.
+    let top: IRFunc = t;
+    while(
+        top.parent instanceof IRFunc
+        && !( top.parent.parent instanceof IRApp && top.parent.parent.fn === top.parent )
+        && !( top.parent.parent instanceof IRCase && top.parent.parent.constrTerm !== top.parent )
+    ) {
+        top = top.parent;
+    }
+    if( top.parent === undefined || entryLambdas.has( top ) ) return false;
+    if( top.parent instanceof IRApp && top.parent.fn === top ) return false;
+    if( top.parent instanceof IRCase && top.parent.constrTerm !== top ) return false;
+    // A lambda bound to a low-use variable (even with a local let/case preamble)
+    // executes fewer than `minCallCount` times unless its call site is already hot.
+    // For 3-arg `Case(Constr 0)` call packing (+10 flat bits = 18.75 lv ref vs
+    // 6.92 lv/call exec savings), breakeven is >= 3 calls.
+    const boundSym = findEnclosingLetBoundSymLocal( top );
+    if( boundSym !== undefined && ( varRefCounts.get( boundSym ) ?? 0 ) < minCallCount )
+    {
+        return false;
+    }
+    return true;
+}
+
 /**
- * Lightweight pass that converts any remaining saturated/multi-arg calls of
- * 3 or more arguments (`(((f a1) a2) a3) ...` where `f` is not an `IRFunc`)
- * into `case (constr 0 a1 a2 a3 ...) [f]`, without disturbing binder ordering.
+ * Lightweight pass that converts any remaining saturated/multi-arg calls
+ * (`(((f a1) a2) a3) ...` where `f` is not an `IRFunc`) into
+ * `case (constr 0 a1 a2 a3 ...) [f]`, without disturbing binder ordering.
+ *
+ * For n = 3..4 arguments on cold 1-shot code, `case (constr 0)` costs more in
+ * flat ref-script bytes (+10b/+7b) than it saves in CEK steps, so n = 3..4 is
+ * packed only inside hot/repeated closures while n >= 5 is packed everywhere.
  */
 export function groupMultiArgCallsAndReturnRoot( root: IRTerm ): IRTerm
 {
-    const stack: IRTerm[] = [ root ];
-    let t: IRTerm;
+    const entryLambdas = collectEntryLambdas( root );
+    const varRefCounts = countVarRefs( root );
+    const stack: Array<{ node: IRTerm; hot: boolean }> = [ { node: root, hot: false } ];
 
-    while( t = stack.pop()! )
+    while( stack.length > 0 )
     {
+        const { node: t, hot } = stack.pop()!;
+        const minArgs = hot ? 3 : 5;
+
         if( t instanceof IRApp && !( t.fn instanceof IRFunc ) )
         {
             const appTerms = getApplicationTerms( t );
-            if( appTerms && !( appTerms.func instanceof IRFunc ) && appTerms.args.length >= 3 )
+            if( appTerms && !( appTerms.func instanceof IRFunc ) && appTerms.args.length >= minArgs )
             {
                 const { func, args } = appTerms;
                 let hasTrace = false;
@@ -57,41 +199,37 @@ export function groupMultiArgCallsAndReturnRoot( root: IRTerm ): IRTerm
                     else if( t.parent ) _modifyChildFromTo( t.parent, t, newTerm );
                     else continue;
 
-                    stack.push( ...args, func );
+                    for( const a of args ) stack.push({ node: a, hot });
+                    stack.push({ node: func, hot });
                     continue;
                 }
             }
         }
-        stack.push( ...t.children() );
+        const childHot = hot || isNonEntryCallableLambda( t, entryLambdas, varRefCounts, 3 );
+        for( const c of t.children() ) stack.push({ node: c, hot: childHot });
     }
 
     return root;
 }
 
-// type StackEntry = [ term: IRTerm, dbn: number ];
-type StackEntry = IRTerm;
+type StackEntry = { node: IRTerm; hot: boolean };
 
 export function performUplcOptimizationsAndReturnRoot(
     root: IRTerm,
-    options: CompilerOptions
+    options: CompilerOptions,
+    deferMultiArgPacking: boolean = false
 ): IRTerm
 {
-    // const opts = options.uplcOptimizations;
-    // if( isDebugUplcOptimizations( opts ) ) return root;
-
-    // const {
-    //     groupApplications,
-    //     inlineSingleUse: shouldInlineSingleUse,
-    //     simplifyWrappedPartialFuncApps,
-    //     removeForceDelay
-    // } = opts;
-
     root = expandFuncsAndReturnRoot( root );
-    const stack: StackEntry[] = [ root ];
-    let t: IRTerm = root
+    const entryLambdas = collectEntryLambdas( root );
+    const varRefCounts = countVarRefs( root );
+    const stack: StackEntry[] = [ { node: root, hot: false } ];
 
-    while( t = stack.pop()! )
+    while( stack.length > 0 )
     {
+        const { node: t, hot } = stack.pop()!;
+        const childHot = hot || isNonEntryCallableLambda( t, entryLambdas, varRefCounts );
+
         if(
             t instanceof IRApp
             && isIdLike( t.fn )
@@ -104,26 +242,31 @@ export function performUplcOptimizationsAndReturnRoot(
             substituteInTracePoints( arg, fn.params[0], arg );
             if( t.parent ) _modifyChildFromTo( t.parent, t, arg );
             else root = arg;
-            stack.push( arg );
+            stack.push({ node: arg, hot });
             continue;
         }
 
-        const indepApps = groupIndependentApplications( t );
+        const indepApps = groupIndependentApplications( t, hot );
         if( indepApps ) {
             const { newRoot, args, nextBody } = indepApps;
             if( newRoot ) root = newRoot;
-            stack.push( ...args );
-            stack.push( nextBody );
+            for( const a of args ) stack.push({ node: a, hot });
+            stack.push({ node: nextBody, hot });
             continue;
         }
 
-        // group 3 or more consecutive applications into a case
+        // group multi-arg consecutive applications into a case:
+        // n >= 5 everywhere; n >= 3 inside callable/loop closures.
+        // Deferred when called from `compileIRToUPLC` so `hoistFrequentConstants`,
+        // `factorColdBuiltinArgs`, and `scopeAndOrderBindings` see raw `IRApp` chains
+        // before the final `groupMultiArgCallsAndReturnRoot` pass packs them.
         const consecutiveAppTerms = getApplicationTerms( t );
         if( consecutiveAppTerms )
         {
             const { func, args } = consecutiveAppTerms;
+            const minArgs = hot ? 3 : 5;
 
-            if( args.length > 2 ) {
+            if( !deferMultiArgPacking && args.length >= minArgs ) {
                 const newTerm = new IRCase(
                     new IRConstr( 0, args ),
                     [ func ]
@@ -135,12 +278,14 @@ export function performUplcOptimizationsAndReturnRoot(
                 );
                 else root = newTerm;
 
-                stack.push( ...args, func );
+                for( const a of args ) stack.push({ node: a, hot });
+                stack.push({ node: func, hot: childHot });
                 continue;
             }
 
             // else normal application traversing
-            stack.push( ...args, func );
+            for( const a of args ) stack.push({ node: a, hot });
+            stack.push({ node: func, hot: childHot });
             continue;
         }
 
@@ -151,7 +296,7 @@ export function performUplcOptimizationsAndReturnRoot(
             t instanceof IRSelfCall
         ) throw new Error("Unexpected term while performing uplc optimizations");
 
-        stack.push( ...t.children() );
+        for( const c of t.children() ) stack.push({ node: c, hot: childHot });
     }
 
     return root;
@@ -172,7 +317,7 @@ function isIdLike( term: IRTerm ): boolean
  * @returns either an object containing the new root, sorted args and next body
  *          or undefined if grouping wasnt possible (root is the same)
  */
-function groupIndependentApplications( root: IRTerm ): { newRoot: IRTerm | undefined, args: IRTerm[], nextBody: IRTerm } | undefined
+function groupIndependentApplications( root: IRTerm, hot: boolean = true ): { newRoot: IRTerm | undefined, args: IRTerm[], nextBody: IRTerm } | undefined
 {
     const parent = root.parent;
 
@@ -292,7 +437,8 @@ function groupIndependentApplications( root: IRTerm ): { newRoot: IRTerm | undef
 
     let nextBody = func.body;
     if( finalArgs.length > 0 ) {
-        if( finalArgs.length <= 2 ) {
+        const minArgs = hot ? 3 : 5;
+        if( finalArgs.length < minArgs ) {
             for( const a of finalArgs ) {
                 nextBody = new IRApp( nextBody, a );
             }
@@ -309,10 +455,10 @@ function groupIndependentApplications( root: IRTerm ): { newRoot: IRTerm | undef
     {
         const group = groups[i];
         if( group.length <= 0 ) continue;
-        // For 1 or 2 bindings, nested `App(Lam)` takes the exact same number of
-        // CEK steps (2 or 4) as `Case(Constr 0)` while saving ~13 flat bits for k=2.
-        // Only use `Case(Constr 0)` for k >= 3 (k + 2 steps vs 2k steps).
-        if( group.length <= 2 ) {
+        // On hot/repeated scopes pack k >= 3 (k + 2 steps vs 2k steps); on cold
+        // 1-shot code only pack k >= 5 so k = 3, 4 don't pay net flat-size overhead.
+        const minLetPack = hot ? 3 : 5;
+        if( group.length < minLetPack ) {
             for( let k = group.length - 1; k >= 0; k-- ) {
                 newTerm = new IRApp(
                     new IRFunc( [ group[k] ], newTerm ),

@@ -21,6 +21,7 @@ import { replaceForcedNativesWithHoisted } from "./subRoutines/replaceForcedNati
 import { hoistPartialBuiltins } from "./subRoutines/hoistPartialBuiltins";
 import { hoistLoopInvariantPartialBuiltinsAndReturnRoot } from "./subRoutines/hoistLoopInvariantPartialBuiltinsAndReturnRoot";
 import { hoistFrequentConstantsAndReturnRoot } from "./subRoutines/hoistFrequentConstantsAndReturnRoot";
+import { factorColdBuiltinArgsAndReturnRoot } from "./subRoutines/factorColdBuiltinArgsAndReturnRoot";
 import { scopeAndOrderBindingsAndReturnRoot } from "./subRoutines/scopeAndOrderBindingsAndReturnRoot";
 import { ensureUniqueBinderSymbols } from "./subRoutines/ensureUniqueBinderSymbols";
 import {
@@ -34,6 +35,7 @@ import { rewriteToCaseOverConstAndReturnRoot } from "./subRoutines/rewriteToCase
 import { rewriteHeadTailInCaseConsAndReturnRoot } from "./subRoutines/rewriteHeadTailInCaseConsAndReturnRoot";
 import { introduceCaseForDualHeadTailAndReturnRoot } from "./subRoutines/introduceCaseForDualHeadTailAndReturnRoot";
 import { inlineSingleUseLetBindingsAndReturnRoot } from "./subRoutines/inlineSingleUseLetBindingsAndReturnRoot";
+import { coalesceSingleBranchCasesAndReturnRoot } from "./subRoutines/coalesceSingleBranchCasesAndReturnRoot";
 import { _debug_assertClosedIR, onlyHoistedAndLetted, prettyIR, prettyIRJsonStr, prettyIRText } from "../utils";
 import { ToUplcCtx } from "./ctx/ToUplcCtx";
 import type { UplcMarks } from "../sourceMap/uplcMarks";
@@ -195,7 +197,7 @@ export function compileIRToUPLC(
     // pattern-matchable as a native. (`strictChooseList` is already
     // lowered to `IRCase` unconditionally by the earlier
     // `rewriteNativesAppliedToConstantsAndReturnRoot` pass.)
-    term = rewriteToCaseOverConstAndReturnRoot( term );
+    term = rewriteToCaseOverConstAndReturnRoot( term, options.uplcOptimizations?.optimizeBindingLayout === true );
     dbgClosed( term, "rewriteToCaseOverConstAndReturnRoot" );
 
     // Inside `case L of cons h t -> body`, replace any `headList(L)` /
@@ -403,6 +405,11 @@ export function compileIRToUPLC(
     term = inlineSingleUseLetBindingsAndReturnRoot( term );
     dbgClosed( term, "inlineSingleUseLetBindingsAndReturnRoot" );
 
+    // Coalesce repeated single-branch `case` field extractions on the same variable
+    // and drop dead single-branch `case` nodes on provably `Constr 0` scrutinees.
+    term = coalesceSingleBranchCasesAndReturnRoot( term );
+    dbgClosed( term, "coalesceSingleBranchCasesAndReturnRoot" );
+
     // Post-let multi-stage partial builtin hoisting: lifts loop/function-invariant
     // under-saturated partial builtin applications (including multi-stage chains
     // through bound variables like `v11(896)` where `v11 = integerToByteString(false)`
@@ -419,7 +426,7 @@ export function compileIRToUPLC(
     term = removeUnusedVarsAndReturnRoot( term );
     dbgClosed( term, "removeUnusedVarsAndReturnRoot" );
 
-    term = performUplcOptimizationsAndReturnRoot( term, options );
+    term = performUplcOptimizationsAndReturnRoot( term, options, true );
     dbgClosed( term, "performUplcOptimizationsAndReturnRoot" );
 
     // the optimization passes can create fresh single-use bindings
@@ -427,16 +434,33 @@ export function compileIRToUPLC(
     term = inlineSingleUseLetBindingsAndReturnRoot( term );
     dbgClosed( term, "inlineSingleUseLetBindingsAndReturnRoot:postOpt" );
 
+    term = coalesceSingleBranchCasesAndReturnRoot( term );
+    dbgClosed( term, "coalesceSingleBranchCasesAndReturnRoot:postOpt" );
+
+    // Catch eta-redexes (including `case (constr 0 [params]) [fn]`) exposed by post-opt inlining
+    term = etaReduceLambdasAndReturnRoot( term );
+    dbgClosed( term, "etaReduceLambdasAndReturnRoot:postOpt" );
+
     // Hoist frequently repeated integer & bytestring literals whose flat
     // encoding savings exceed binding overhead (>= 24 bits net saved).
     term = hoistFrequentConstantsAndReturnRoot( term );
     dbgClosed( term, "hoistFrequentConstantsAndReturnRoot" );
 
+    // Post-constant-hoist 1st-arg partial CSE & cold-site 2nd-arg builtin factoring (opt-in).
+    if( options.uplcOptimizations?.factorColdBuiltinArgs === true )
+    {
+        term = factorColdBuiltinArgsAndReturnRoot( term );
+        dbgClosed( term, "factorColdBuiltinArgsAndReturnRoot" );
+    }
+
     // Immediate-dominator scoping, strict single-use setup inlining,
     // weighted reverse-postorder + `_near_users` de Bruijn proximity ordering,
-    // and `Case(Constr 0)` grouping for k >= 3 mutually-independent bindings.
-    term = scopeAndOrderBindingsAndReturnRoot( term );
-    dbgClosed( term, "scopeAndOrderBindingsAndReturnRoot" );
+    // `Case(Constr 0)` grouping, and `dbn >= 128` checkpoint aliasing (opt-in).
+    if( options.uplcOptimizations?.optimizeBindingLayout === true )
+    {
+        term = scopeAndOrderBindingsAndReturnRoot( term );
+        dbgClosed( term, "scopeAndOrderBindingsAndReturnRoot" );
+    }
 
     // Pack any remaining >= 3-argument calls exposed by post-opt inlining into
     // `Case(Constr 0, [f])` without disturbing the de Bruijn binder order.
@@ -445,7 +469,7 @@ export function compileIRToUPLC(
 
     // Rewrite strictIfThenElse into IRCase-over-Const, and prune
     // trailing IRError continuations from any IRCase.
-    term = rewriteToCaseOverConstAndReturnRoot( term );
+    term = rewriteToCaseOverConstAndReturnRoot( term, options.uplcOptimizations?.optimizeBindingLayout === true );
     dbgClosed( term, "rewriteToCaseOverConstAndReturnRoot" );
 
     term = ensureProperlyForcedBuiltinsAndReturnRoot( term );

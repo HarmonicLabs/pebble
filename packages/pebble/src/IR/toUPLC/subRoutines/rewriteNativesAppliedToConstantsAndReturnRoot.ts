@@ -163,33 +163,15 @@ export function rewriteNativesAppliedToConstantsAndReturnRoot( term: IRTerm ): I
                         continue;
                     }
                     else if( typeof lhsInt === "bigint" ) {
-                        const newTerm = _ir_apps(
-                            IRNative.strictIfThenElse,
-                            rebuiltCondition( _ir_apps(
-                                new IRHoisted(
-                                    _ir_apps(
-                                        IRNative.lessThanEqualInteger,
-                                        lhs
-                                    )
-                                ),
-                                rhs
-                            ), conditionArg, false ),
-                            thenArg,
-                            elseArg
-                        );
-                        modifyTermAndPushToReprocess( current, newTerm );
+                        enqueueChildren( current.children() );
                         continue;
                     }
                     else if( typeof rhsInt === "bigint" ) {
                         const newTerm = _ir_apps(
                             IRNative.strictIfThenElse,
                             rebuiltCondition( _ir_apps(
-                                new IRHoisted(
-                                    _ir_apps(
-                                        IRNative.lessThanInteger,
-                                        rhs,
-                                    )
-                                ),
+                                IRNative.lessThanInteger,
+                                rhs,
                                 lhs
                             ), conditionArg, true ),
                             elseArg,
@@ -214,33 +196,15 @@ export function rewriteNativesAppliedToConstantsAndReturnRoot( term: IRTerm ): I
                         continue;
                     }
                     else if( typeof lhsInt === "bigint" ) {
-                        const newTerm = _ir_apps(
-                            IRNative.strictIfThenElse,
-                            rebuiltCondition( _ir_apps(
-                                new IRHoisted(
-                                    _ir_apps(
-                                        IRNative.lessThanInteger,
-                                        lhs
-                                    )
-                                ),
-                                rhs
-                            ), conditionArg, false ),
-                            thenArg,
-                            elseArg
-                        );
-                        modifyTermAndPushToReprocess( current, newTerm );
+                        enqueueChildren( current.children() );
                         continue;
                     }
                     else if( typeof rhsInt === "bigint" ) {
                         const newTerm = _ir_apps(
                             IRNative.strictIfThenElse,
                             rebuiltCondition( _ir_apps(
-                                new IRHoisted(
-                                    _ir_apps(
-                                        IRNative.lessThanEqualInteger,
-                                        rhs,
-                                    )
-                                ),
+                                IRNative.lessThanEqualInteger,
+                                rhs,
                                 lhs
                             ), conditionArg, true ),
                             elseArg,
@@ -343,27 +307,14 @@ export function rewriteNativesAppliedToConstantsAndReturnRoot( term: IRTerm ): I
                     continue;
                 }
                 else if( typeof fstInt === "bigint" ) {
-                    const newTerm = _ir_apps(
-                        new IRHoisted(
-                            _ir_apps(
-                                IRNative.equalsInteger,
-                                fstArg
-                            )
-                        ),
-                        sndArg 
-                    );
-                    modifyTermAndPushToReprocess( current, newTerm );
+                    enqueueChildren( current.children() );
                     continue;
                 }
                 else if( typeof sndInt === "bigint" ) {
                     const newTerm = _ir_apps(
-                        new IRHoisted(
-                            _ir_apps(
-                                IRNative.equalsInteger,
-                                sndArg
-                            )
-                        ),
-                        fstArg 
+                        IRNative.equalsInteger,
+                        sndArg,
+                        fstArg
                     );
                     modifyTermAndPushToReprocess( current, newTerm );
                     continue;
@@ -404,27 +355,14 @@ export function rewriteNativesAppliedToConstantsAndReturnRoot( term: IRTerm ): I
                     continue;
                 }
                 else if( typeof fstInt === "bigint" ) {
-                    const newTerm = _ir_apps(
-                        new IRHoisted(
-                            _ir_apps(
-                                IRNative.addInteger,
-                                fstArg
-                            )
-                        ),
-                        sndArg 
-                    );
-                    modifyTermAndPushToReprocess( current, newTerm );
+                    enqueueChildren( current.children() );
                     continue;
                 }
                 else if( typeof sndInt === "bigint" ) {
                     const newTerm = _ir_apps(
-                        new IRHoisted(
-                            _ir_apps(
-                                IRNative.addInteger,
-                                sndArg
-                            )
-                        ),
-                        fstArg 
+                        IRNative.addInteger,
+                        sndArg,
+                        fstArg
                     );
                     modifyTermAndPushToReprocess( current, newTerm );
                     continue;
@@ -454,12 +392,8 @@ export function rewriteNativesAppliedToConstantsAndReturnRoot( term: IRTerm ): I
                 }
                 else if( typeof sndInt === "bigint" ) {
                     const newTerm = _ir_apps(
-                        new IRHoisted(
-                            _ir_apps(
-                                IRNative.addInteger,
-                                IRConst.int( -sndInt )
-                            )
-                        ),
+                        IRNative.addInteger,
+                        IRConst.int( -sndInt ),
                         fstArg
                     );
                     modifyTermAndPushToReprocess( current, newTerm );
@@ -480,26 +414,13 @@ export function rewriteNativesAppliedToConstantsAndReturnRoot( term: IRTerm ): I
                     continue;
                 }
                 else if( typeof fstInt === "bigint" ) {
-                    const newTerm = preserveTraces( _ir_apps(
-                        new IRHoisted(
-                            _ir_apps(
-                                IRNative.multiplyInteger,
-                                fstArg
-                            )
-                        ),
-                        sndArg
-                    ) );
-                    modifyTermAndPushToReprocess( current, newTerm );
+                    enqueueChildren( current.children() );
                     continue;
                 }
                 else if( typeof sndInt === "bigint" ) {
                     const newTerm = preserveTraces( _ir_apps(
-                        new IRHoisted(
-                            _ir_apps(
-                                IRNative.multiplyInteger,
-                                sndArg
-                            )
-                        ),
+                        IRNative.multiplyInteger,
+                        sndArg,
                         fstArg
                     ) );
                     modifyTermAndPushToReprocess( current, newTerm );

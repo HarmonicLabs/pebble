@@ -24,6 +24,56 @@ export function tirExpandedWeight( expr: TirExpr ): number
     if( ctorName === "TirHoistedExpr" ) return 1;
     if( ctorName === "TirTraceExpr" && (expr as any).expr ) return tirExpandedWeight( (expr as any).expr );
     let w = 1;
+    // `TirFuncExpr.body` is a `TirBlockStmt` (no `.toIR`), and `TirCaseExpr.cases`
+    // / `wildcardCase` wrap arm bodies in `TirCaseMatcher` / `TirWildcardCaseMatcher`.
+    // Walk into them so local closures and `case` expressions report their true
+    // expanded IR weight instead of `1` (which would bypass continuation-let
+    // binding and cause exponential DAG-to-tree cloning during `toIR()`).
+    if( ctorName === "TirFuncExpr" )
+    {
+        const stmts = (expr as any).body?.stmts;
+        if( Array.isArray( stmts ) )
+        {
+            for( const stmt of stmts )
+            {
+                const bodyExpr = stmt?.value ?? stmt?.initExpr ?? stmt?.assignedExpr;
+                if( bodyExpr && typeof bodyExpr.toIR === "function" )
+                {
+                    w += tirExpandedWeight( bodyExpr as TirExpr );
+                    if( w >= MAX_TIR_EXPANDED_WEIGHT ) return MAX_TIR_EXPANDED_WEIGHT;
+                }
+            }
+        }
+        return w;
+    }
+    if( ctorName === "TirCaseExpr" )
+    {
+        const matchExpr = (expr as any).matchExpr;
+        if( matchExpr && typeof matchExpr.toIR === "function" )
+        {
+            w += tirExpandedWeight( matchExpr as TirExpr );
+            if( w >= MAX_TIR_EXPANDED_WEIGHT ) return MAX_TIR_EXPANDED_WEIGHT;
+        }
+        const cases = (expr as any).cases;
+        if( Array.isArray( cases ) )
+        {
+            for( const c of cases )
+            {
+                if( c?.body && typeof c.body.toIR === "function" )
+                {
+                    w += tirExpandedWeight( c.body as TirExpr );
+                    if( w >= MAX_TIR_EXPANDED_WEIGHT ) return MAX_TIR_EXPANDED_WEIGHT;
+                }
+            }
+        }
+        const wc = (expr as any).wildcardCase;
+        if( wc?.body && typeof wc.body.toIR === "function" )
+        {
+            w += tirExpandedWeight( wc.body as TirExpr );
+            if( w >= MAX_TIR_EXPANDED_WEIGHT ) return MAX_TIR_EXPANDED_WEIGHT;
+        }
+        return w;
+    }
     for( const val of Object.values( expr ) )
     {
         if( val === null || typeof val !== "object" ) continue;

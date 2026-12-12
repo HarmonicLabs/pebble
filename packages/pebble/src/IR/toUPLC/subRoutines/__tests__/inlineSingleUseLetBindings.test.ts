@@ -439,6 +439,93 @@ describe("inlineSingleUseLetBindings", () => {
         expect( countVar( out, p ) ).toBe( 2 );
     });
 
+    test("scenario 14: Rule A1 lifts let out of IRCase.constrTerm and enables beta-reduction", () => {
+        const tmp = Symbol("tmp");
+        const a = Symbol("a");
+        const b = Symbol("b");
+        const x = Symbol("x");
+
+        // case ((λtmp. Constr 0 [tmp, tmp]) (x + 1)) of [\a b -> a + b]
+        const root = new IRFunc(
+            [ x ],
+            new IRCase(
+                letApp(
+                    tmp,
+                    _ir_apps( IRNative.addInteger, new IRVar( x ), IRConst.int( 1 ) ),
+                    new IRConstr( 0, [ new IRVar( tmp ), new IRVar( tmp ) ] )
+                ),
+                [ new IRFunc( [ a, b ], _ir_apps( IRNative.addInteger, new IRVar( a ), new IRVar( b ) ) ) ]
+            )
+        );
+
+        const out = inlineSingleUseLetBindingsAndReturnRoot( root );
+
+        // Case(Constr 0) should be completely eliminated; tmp remains bound once and used twice!
+        expect( containsVar( out, a ) ).toBe( false );
+        expect( containsVar( out, b ) ).toBe( false );
+        expect( countVar( out, tmp ) ).toBe( 2 );
+    });
+
+    test("scenario 15: Rule B pushes let preamble around Case(Constr 0) continuation and beta-reduces", () => {
+        const v = Symbol("v");
+        const a = Symbol("a");
+        const b = Symbol("b");
+        const x = Symbol("x");
+
+        // case (Constr 0 [x, 10]) of [(λv. \a b -> a + b + v + v) (x + 1)]
+        const root = new IRFunc(
+            [ x ],
+            new IRCase(
+                new IRConstr( 0, [ new IRVar( x ), IRConst.int( 10 ) ] ),
+                [
+                    letApp(
+                        v,
+                        _ir_apps( IRNative.addInteger, new IRVar( x ), IRConst.int( 1 ) ),
+                        new IRFunc(
+                            [ a, b ],
+                            _ir_apps(
+                                IRNative.addInteger,
+                                _ir_apps( IRNative.addInteger, new IRVar( a ), new IRVar( b ) ),
+                                _ir_apps( IRNative.addInteger, new IRVar( v ), new IRVar( v ) )
+                            )
+                        )
+                    )
+                ]
+            )
+        );
+
+        const out = inlineSingleUseLetBindingsAndReturnRoot( root );
+
+        // Case(Constr 0) should be eliminated; a and b substituted; v remains bound once.
+        expect( containsVar( out, a ) ).toBe( false );
+        expect( containsVar( out, b ) ).toBe( false );
+        expect( countVar( out, v ) ).toBe( 2 );
+    });
+
+    test("ANF let-associativity: floats single-use closure preamble so outer let-bound closure inlines", () => {
+        const f = Symbol("f");
+        const pre = Symbol("pre");
+        const x = Symbol("x");
+
+        // let f = (let pre = addInteger(10, 20); \x -> addInteger(x, pre))
+        // in f(5)
+        const root = letApp(
+            f,
+            letApp(
+                pre,
+                _ir_apps( IRNative.addInteger, IRConst.int( 10n ), IRConst.int( 20n ) ),
+                new IRFunc( [ x ], _ir_apps( IRNative.addInteger, new IRVar( x ), new IRVar( pre ) ) )
+            ),
+            new IRApp( new IRVar( f ), IRConst.int( 5n ) )
+        );
+
+        const out = inlineSingleUseLetBindingsAndReturnRoot( root );
+
+        // `f` is inlined after floating `pre`, and `x` is beta-reduced into `5`.
+        expect( containsVar( out, f ) ).toBe( false );
+        expect( containsVar( out, x ) ).toBe( false );
+    });
+
 });
 
 function countVar( term: IRTerm, sym: symbol ): number

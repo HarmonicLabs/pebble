@@ -60,11 +60,13 @@ describe("scopeAndOrderBindingsAndReturnRoot", () => {
         expect( ( r2.result as any ).value ).toBe( 135n );
     });
 
-    test("inlines single-use strict startup intermediate and groups >= 3 independent siblings into Case(Constr 0)", () => {
+    test("inlines single-use strict startup intermediate and groups >= 5 cold independent siblings into Case(Constr 0)", () => {
         const tmp = Symbol("tmp");
         const a = Symbol("a");
         const b = Symbol("b");
         const c = Symbol("c");
+        const d = Symbol("d");
+        const e = Symbol("e");
         const x = Symbol("x");
 
         const root = letBind(
@@ -75,19 +77,41 @@ describe("scopeAndOrderBindingsAndReturnRoot", () => {
                 _ir_apps( IRNative.multiplyInteger, new IRVar( tmp ), IRConst.int( 2 ) ),
                 letBind(
                     b,
-                    IRConst.int( 3 ),
+                    _ir_apps( IRNative.addInteger, IRConst.int( 1 ), IRConst.int( 2 ) ),
                     letBind(
                         c,
-                        IRConst.int( 4 ),
-                        new IRFunc(
-                            [ x ],
-                            _ir_apps(
-                                IRNative.addInteger,
-                                new IRVar( x ),
-                                _ir_apps(
-                                    IRNative.addInteger,
-                                    new IRVar( a ),
-                                    _ir_apps( IRNative.addInteger, new IRVar( b ), new IRVar( c ) )
+                        _ir_apps( IRNative.addInteger, IRConst.int( 1 ), IRConst.int( 3 ) ),
+                        letBind(
+                            d,
+                            _ir_apps( IRNative.addInteger, IRConst.int( 1 ), IRConst.int( 4 ) ),
+                            letBind(
+                                e,
+                                _ir_apps( IRNative.addInteger, IRConst.int( 1 ), IRConst.int( 5 ) ),
+                                new IRFunc(
+                                    [ x ],
+                                    // Each of a..e is used twice so none are single-use inlined into the entry lambda;
+                                    // all 5 are mutually independent and pack into Case(Constr 0).
+                                    _ir_apps(
+                                        IRNative.addInteger,
+                                        new IRVar( x ),
+                                        _ir_apps(
+                                            IRNative.addInteger,
+                                            _ir_apps( IRNative.addInteger, new IRVar( a ), new IRVar( a ) ),
+                                            _ir_apps(
+                                                IRNative.addInteger,
+                                                _ir_apps( IRNative.addInteger, new IRVar( b ), new IRVar( b ) ),
+                                                _ir_apps(
+                                                    IRNative.addInteger,
+                                                    _ir_apps( IRNative.addInteger, new IRVar( c ), new IRVar( c ) ),
+                                                    _ir_apps(
+                                                        IRNative.addInteger,
+                                                        _ir_apps( IRNative.addInteger, new IRVar( d ), new IRVar( d ) ),
+                                                        _ir_apps( IRNative.addInteger, new IRVar( e ), new IRVar( e ) )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
                                 )
                             )
                         )
@@ -97,13 +121,14 @@ describe("scopeAndOrderBindingsAndReturnRoot", () => {
         );
 
         const out = scopeAndOrderBindingsAndReturnRoot( root );
-        // `tmp` is inlined into `a`; then `a, b, c` are 3 mutually-independent siblings -> Case(Constr 0)
+        // `tmp` is inlined into `a`; then `a, b, c, d, e` are 5 mutually-independent siblings -> Case(Constr 0)
         expect( out ).toBeInstanceOf( IRCase );
-        expect( ( ( out as IRCase ).constrTerm as IRConstr ).fields.length ).toBe( 3 );
+        expect( ( ( out as IRCase ).constrTerm as IRConstr ).fields.length ).toBe( 5 );
 
         const optUplc = ToUplcCtx.root().convert( out );
         const res = Machine.eval( new Application( optUplc, UPLCConst.int( 1 ) ) );
-        expect( ( res.result as any ).value ).toBe( 68n );
+        // x=1 + 2*(60 + 3 + 4 + 5 + 6) = 1 + 156 = 157
+        expect( ( res.result as any ).value ).toBe( 157n );
     });
 
     test("orders heavily-referenced binding near users to eliminate >= 128 de Bruijn indices", () => {
@@ -144,6 +169,198 @@ describe("scopeAndOrderBindingsAndReturnRoot", () => {
         const afterLong = countLongVars( ToUplcCtx.root().convert( out ) );
 
         expect( afterLong ).toBeLessThan( beforeLong );
+    });
+
+    test("coalesces interleaved independent producer/consumer bindings into Case(Constr 0) packs", () => {
+        const a0 = Symbol("a0"), a1 = Symbol("a1");
+        const b0 = Symbol("b0"), b1 = Symbol("b1");
+        const c0 = Symbol("c0"), c1 = Symbol("c1");
+        const d0 = Symbol("d0"), d1 = Symbol("d1");
+        const e0 = Symbol("e0"), e1 = Symbol("e1");
+        const x = Symbol("x");
+
+        // Interleaved: a0, a1(a0), b0, b1(b0), c0, c1(c0), d0, d1(d0), e0, e1(e0)
+        // Without coalescing, every pair breaks independence -> 0 Case(Constr 0) packs!
+        // With coalescing, [a0,b0,c0,d0,e0] and [a1,b1,c1,d1,e1] each pack into Case(Constr 0)!
+        const body = new IRFunc(
+            [ x ],
+            _ir_apps(
+                IRNative.addInteger,
+                new IRVar( x ),
+                _ir_apps(
+                    IRNative.addInteger,
+                    _ir_apps( IRNative.addInteger, new IRVar( a0 ), new IRVar( a1 ) ),
+                    _ir_apps(
+                        IRNative.addInteger,
+                        _ir_apps( IRNative.addInteger, new IRVar( b0 ), new IRVar( b1 ) ),
+                        _ir_apps(
+                            IRNative.addInteger,
+                            _ir_apps( IRNative.addInteger, new IRVar( c0 ), new IRVar( c1 ) ),
+                            _ir_apps(
+                                IRNative.addInteger,
+                                _ir_apps( IRNative.addInteger, new IRVar( d0 ), new IRVar( d1 ) ),
+                                _ir_apps( IRNative.addInteger, new IRVar( e0 ), new IRVar( e1 ) )
+                            )
+                        )
+                    )
+                )
+            )
+        );
+
+        let root: IRTerm = body;
+        const pairs: Array<[symbol, symbol, bigint]> = [
+            [ a0, a1, 10n ], [ b0, b1, 20n ], [ c0, c1, 30n ], [ d0, d1, 40n ], [ e0, e1, 50n ]
+        ];
+        for( let i = pairs.length - 1; i >= 0; i-- )
+        {
+            const [ p, q, v ] = pairs[i];
+            root = letBind( p, _ir_apps( IRNative.addInteger, IRConst.int( v ), IRConst.int( 1 ) ),
+                letBind( q, _ir_apps( IRNative.multiplyInteger, new IRVar( p ), IRConst.int( 2 ) ), root ) );
+        }
+
+        const origUplc = ToUplcCtx.root().convert( root.clone() );
+        const out = scopeAndOrderBindingsAndReturnRoot( root );
+        const optUplc = ToUplcCtx.root().convert( out );
+
+        const r1 = Machine.eval( new Application( origUplc, UPLCConst.int( 5 ) ) );
+        const r2 = Machine.eval( new Application( optUplc, UPLCConst.int( 5 ) ) );
+        expect( r2.result ).toEqual( r1.result );
+        expect( out ).toBeInstanceOf( IRCase );
+        expect( ( ( out as IRCase ).constrTerm as IRConstr ).fields.length ).toBe( 5 );
+    });
+
+    test("Bug #8 & #10 regression: detached inner closure preamble NEVER inlines setup work into repeated closure body", () => {
+        const helper = Symbol("helper");
+        const pre1 = Symbol("pre1");
+        const pre2 = Symbol("pre2");
+        const s = Symbol("s");
+        const arg = Symbol("arg");
+
+        // let helper = (let pre1 = multiplyInteger(1000003, 999983); let pre2 = addInteger(pre1, 7); \s -> s + pre2)
+        // in \arg -> helper(helper(helper(helper(arg))))
+        // Previously, `isEntryLambdaTail` walked up detached sub-spines, saw `parent === undefined`,
+        // mistook `\s -> ...` for a program entry lambda, and inlined `pre1`/`pre2` INSIDE `\s -> ...`
+        // (re-executing setup on every call!).
+        const innerSetup = letBind(
+            pre1,
+            _ir_apps( IRNative.multiplyInteger, IRConst.int( 1000003n ), IRConst.int( 999983n ) ),
+            letBind(
+                pre2,
+                _ir_apps( IRNative.addInteger, new IRVar( pre1 ), IRConst.int( 7n ) ),
+                new IRFunc( [ s ], _ir_apps( IRNative.addInteger, new IRVar( s ), new IRVar( pre2 ) ) )
+            )
+        );
+
+        const root = letBind(
+            helper,
+            innerSetup,
+            letBind(
+                Symbol("pad"),
+                IRConst.int( 1n ),
+                new IRFunc(
+                    [ arg ],
+                    new IRApp(
+                        new IRVar( helper ),
+                        new IRApp(
+                            new IRVar( helper ),
+                            new IRApp(
+                                new IRVar( helper ),
+                                new IRApp( new IRVar( helper ), new IRVar( arg ) )
+                            )
+                        )
+                    )
+                )
+            )
+        );
+
+        const origUplc = ToUplcCtx.root().convert( root.clone() );
+        const out = scopeAndOrderBindingsAndReturnRoot( root );
+        const optUplc = ToUplcCtx.root().convert( out );
+
+        const r1 = Machine.eval( new Application( origUplc, UPLCConst.int( 10n ) ) );
+        const r2 = Machine.eval( new Application( optUplc, UPLCConst.int( 10n ) ) );
+        expect( r2.result ).toEqual( r1.result );
+        // If `pre1`/`pre2` had been wrongly inlined into `\s -> ...`, CPU would jump by 3x multiplyInteger!
+        expect( r2.budgetSpent.cpu ).toBeLessThanOrEqual( r1.budgetSpent.cpu );
+    });
+
+    test("sinks single-use closed call to known-total helper into branch without evaluating on taken false branch", () => {
+        const dbl = Symbol("dbl");
+        const derived = Symbol("derived");
+        const x = Symbol("x");
+        const flag = Symbol("flag");
+
+        // let dbl = \x -> x + x
+        // let derived = dbl(dbl(dbl(12345)))
+        // in \flag -> case flag [0, derived]
+        const root = letBind(
+            dbl,
+            new IRFunc( [ x ], _ir_apps( IRNative.addInteger, new IRVar( x ), new IRVar( x ) ) ),
+            letBind(
+                derived,
+                new IRApp( new IRVar( dbl ), new IRApp( new IRVar( dbl ), new IRApp( new IRVar( dbl ), IRConst.int( 12345n ) ) ) ),
+                new IRFunc( [ flag ], new IRCase( new IRVar( flag ), [ IRConst.int( 0n ), new IRVar( derived ) ] ) )
+            )
+        );
+
+        const origUplc = ToUplcCtx.root().convert( root.clone() );
+        const out = scopeAndOrderBindingsAndReturnRoot( root );
+        const optUplc = ToUplcCtx.root().convert( out );
+
+        const rFalse1 = Machine.eval( new Application( origUplc, UPLCConst.bool( false ) ) );
+        const rFalse2 = Machine.eval( new Application( optUplc, UPLCConst.bool( false ) ) );
+        expect( rFalse2.result ).toEqual( rFalse1.result );
+        expect( ( rFalse2.result as any ).value ).toBe( 0n );
+        // Sunk into branch 1 => NOT evaluated when flag is false!
+        expect( rFalse2.budgetSpent.cpu ).toBeLessThan( rFalse1.budgetSpent.cpu );
+
+        const rTrue1 = Machine.eval( new Application( origUplc, UPLCConst.bool( true ) ) );
+        const rTrue2 = Machine.eval( new Application( optUplc, UPLCConst.bool( true ) ) );
+        expect( rTrue2.result ).toEqual( rTrue1.result );
+        expect( ( rTrue2.result as any ).value ).toBe( 98760n );
+    });
+
+    test("inlineSmallColdBindingsInSegment never duplicates partial builtin into a hot multi-call closure", () => {
+        const add1 = Symbol("add1");
+        const hot = Symbol("hot");
+        const y = Symbol("y");
+        const arg = Symbol("arg");
+
+        // let add1 = addInteger(1)
+        // let hot = \y -> add1(add1(y))
+        // in \arg -> hot(hot(hot(hot(arg))))
+        const root = letBind(
+            add1,
+            new IRApp( IRNative.addInteger, IRConst.int( 1n ) ),
+            letBind(
+                hot,
+                new IRFunc( [ y ], new IRApp( new IRVar( add1 ), new IRApp( new IRVar( add1 ), new IRVar( y ) ) ) ),
+                new IRFunc(
+                    [ arg ],
+                    new IRApp(
+                        new IRVar( hot ),
+                        new IRApp(
+                            new IRVar( hot ),
+                            new IRApp(
+                                new IRVar( hot ),
+                                new IRApp( new IRVar( hot ), new IRVar( arg ) )
+                            )
+                        )
+                    )
+                )
+            )
+        );
+
+        const origUplc = ToUplcCtx.root().convert( root.clone() );
+        const out = scopeAndOrderBindingsAndReturnRoot( root );
+        const optUplc = ToUplcCtx.root().convert( out );
+
+        const r1 = Machine.eval( new Application( origUplc, UPLCConst.int( 5n ) ) );
+        const r2 = Machine.eval( new Application( optUplc, UPLCConst.int( 5n ) ) );
+        expect( r2.result ).toEqual( r1.result );
+        expect( ( r2.result as any ).value ).toBe( 13n );
+        // Partial `addInteger(1)` must NOT be re-constructed on every call to `hot`
+        expect( r2.budgetSpent.cpu ).toBeLessThanOrEqual( r1.budgetSpent.cpu );
     });
 
 });

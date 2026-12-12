@@ -1,6 +1,7 @@
 import { IRApp } from "../../IRNodes/IRApp";
 import { IRCase } from "../../IRNodes/IRCase";
 import { IRConst } from "../../IRNodes/IRConst";
+import { IRConstr } from "../../IRNodes/IRConstr";
 import { IRFunc } from "../../IRNodes/IRFunc";
 import { IRHoisted } from "../../IRNodes/IRHoisted";
 import { IRLetted } from "../../IRNodes/IRLetted";
@@ -85,14 +86,105 @@ export function hoistPartialBuiltins( root: IRTerm ): boolean
     }
     const candidates: Candidate[] = [];
 
+    // Collect once-evaluated entry lambdas (e.g. validator entrypoint sitting at the
+    // end of the top-level let-spine) so their bodies are NOT treated as repeated scopes.
+    const entryLambdas = new Set<IRTerm>();
+    {
+        let cur: IRTerm | undefined = root;
+        while( cur )
+        {
+            if( cur instanceof IRFunc )
+            {
+                entryLambdas.add( cur );
+                break;
+            }
+            if(
+                cur instanceof IRCase
+                && cur.continuations.length === 1
+                && cur.continuations[0] instanceof IRFunc
+            ) {
+                cur = cur.continuations[0].body;
+                continue;
+            }
+            if( cur instanceof IRApp )
+            {
+                let head: IRTerm = cur;
+                let nApps = 0;
+                while( head instanceof IRApp )
+                {
+                    head = head.fn;
+                    nApps++;
+                }
+                if( head instanceof IRFunc )
+                {
+                    if( nApps < head.params.length ) entryLambdas.add( head );
+                    cur = head.body;
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+
+    // Count syntactic variable references across the tree so that single-use
+    // let-bound helper lambdas (`let f = \x -> ... in ... f ...` where `f` is
+    // called once and will be inlined downstream) are NOT treated as repeated
+    // hot scopes that hoist one-shot partial builtins onto the outer spine.
+    const varRefCounts = new Map<symbol, number>();
+    {
+        const stack: IRTerm[] = [ root ];
+        while( stack.length > 0 )
+        {
+            const t = stack.pop()!;
+            if( t instanceof IRVar )
+            {
+                varRefCounts.set( t.name, ( varRefCounts.get( t.name ) ?? 0 ) + 1 );
+                continue;
+            }
+            for( const c of t.children() ) stack.push( c );
+        }
+    }
+
     function isReusableLambda( node: IRTerm ): boolean
     {
         if( node instanceof IRRecursive ) return true;
         if( !( node instanceof IRFunc ) ) return false;
-        if( node.parent === undefined ) return false;
+        if( node.parent === undefined || entryLambdas.has( node ) ) return false;
         // Immediate let-redex `(\x -> body) rhs` or direct IRCase continuation runs once
         if( node.parent instanceof IRApp && node.parent.fn === node ) return false;
         if( node.parent instanceof IRCase && node.parent.constrTerm !== node ) return false;
+        // Single-use let-bound lambda `(\f -> ... f ...) (\x -> ...)` runs at most once
+        // (unless the single use is itself inside an enclosing repeated scope, in which
+        // case `repeatedDepth > 0` already propagates into `node`!).
+        if(
+            node.parent instanceof IRApp
+            && node.parent.arg === node
+            && node.parent.fn instanceof IRFunc
+            && node.parent.fn.params.length === 1
+            && ( varRefCounts.get( node.parent.fn.params[0] ) ?? 0 ) <= 1
+        ) {
+            return false;
+        }
+        if(
+            node.parent instanceof IRConstr
+            && Number( node.parent.index ) === 0
+            && node.parent.parent instanceof IRCase
+            && node.parent.parent.constrTerm === node.parent
+            && node.parent.parent.continuations.length === 1
+            && node.parent.parent.continuations[0] instanceof IRFunc
+        ) {
+            const fn = node.parent.parent.continuations[0];
+            let idx = -1;
+            const fields = node.parent.fields;
+            for( let i = 0; i < fields.length; i++ )
+            {
+                if( fields[i] === node ) { idx = i; break; }
+            }
+            if( idx >= 0 && idx < fn.params.length && ( varRefCounts.get( fn.params[idx] ) ?? 0 ) <= 1 )
+            {
+                return false;
+            }
+        }
         return true;
     }
 
@@ -144,6 +236,7 @@ export function hoistPartialBuiltins( root: IRTerm ): boolean
                 head1.tag === IRNativeTag.addInteger
                 || head1.tag === IRNativeTag.multiplyInteger
                 || head1.tag === IRNativeTag.equalsInteger
+                || head1.tag === IRNativeTag.equalsByteString
             )
         ) {
             maybeSwapCommutativePair( node, app1, repeatedDepth );
@@ -241,11 +334,19 @@ export function hoistPartialBuiltins( root: IRTerm ): boolean
         }
         else
         {
-            if( !inRepeatedScope && count < 2 ) continue;
+            // Outside repeated scopes, hoisting a partial builtin onto the outer spine
+            // at count === 2 adds a new top-level binding (pushing nearby bindings toward
+            // dbn >= 128 and adding CEK startup steps) for negligible flat savings.
+            // Require count >= 3 in cold code; inside repeated scopes, count >= 2 saves
+            // CEK steps on every iteration (single-occurrence loop-invariant partials are
+            // handled locally by `hoistLoopInvariantPartialBuiltinsAndReturnRoot`).
+            const minCount = inRepeatedScope ? 2 : 3;
+            if( count < minCount ) continue;
         }
 
         if( isClosed && isClosedIRTerm( node ) )
         {
+            // Shared across multiple sites: hoist globally to deduplicate.
             _modifyChildFromTo(
                 parent,
                 node,
@@ -253,9 +354,9 @@ export function hoistPartialBuiltins( root: IRTerm ): boolean
             );
             changed = true;
         }
-        else if( inRepeatedScope )
+        else
         {
-            // Invariant over an enclosing loop/reusable function: bind once outside it.
+            // Loop/closure-invariant or multi-use partial application: bind via IRLetted.
             _modifyChildFromTo(
                 parent,
                 node,

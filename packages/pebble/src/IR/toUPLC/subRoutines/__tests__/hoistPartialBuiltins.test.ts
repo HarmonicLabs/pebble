@@ -35,12 +35,17 @@ describe("hoistPartialBuiltins", () => {
     test("canonicalizes commutative addInteger with constant second and hoists repeated partial app", () => {
         const x = Symbol("x");
         const y = Symbol("y");
+        const z = Symbol("z");
         const root = new IRFunc(
-            [ x, y ],
+            [ x, y, z ],
             _ir_apps(
                 IRNative.addInteger,
-                _ir_apps( IRNative.addInteger, new IRVar( x ), IRConst.int( 5 ) ),
-                _ir_apps( IRNative.addInteger, new IRVar( y ), IRConst.int( 5 ) )
+                _ir_apps(
+                    IRNative.addInteger,
+                    _ir_apps( IRNative.addInteger, new IRVar( x ), IRConst.int( 5 ) ),
+                    _ir_apps( IRNative.addInteger, new IRVar( y ), IRConst.int( 5 ) )
+                ),
+                _ir_apps( IRNative.addInteger, new IRVar( z ), IRConst.int( 5 ) )
             )
         );
 

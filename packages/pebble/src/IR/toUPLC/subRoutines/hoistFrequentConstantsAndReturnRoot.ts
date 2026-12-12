@@ -78,11 +78,11 @@ function isDirectLetRhs( c: IRConst ): boolean
  *    large constants; 1-byte ints `-64..63` are ONLY hoisted locally inside a
  *    region so they never suffer 20-bit var encoding!).
  */
-const MIN_SAVING_BITS = 24;
+const MIN_SAVING_BITS = 12;
 const VAR_BITS_1B = 12;
-const BIND_OVERHEAD_BITS = 16;
+const BIND_OVERHEAD_BITS = 8;
 
-function hoistInRegion( region: IRTerm, allowSmallInt: boolean ): IRTerm
+function hoistInRegion( region: IRTerm, mode: "local_small" | "global_all" ): IRTerm
 {
     if( region instanceof IRConst || region instanceof IRVar ) return region;
 
@@ -98,7 +98,7 @@ function hoistInRegion( region: IRTerm, allowSmallInt: boolean ): IRTerm
             const bits = constBitLength( t );
             const key = constKey( t );
             if( bits === undefined || key === undefined ) continue;
-            if( !allowSmallInt && bits <= 17 ) continue;
+            if( mode === "local_small" && bits > 17 ) continue;
             let entry = groups.get( key );
             if( !entry )
             {
@@ -115,11 +115,21 @@ function hoistInRegion( region: IRTerm, allowSmallInt: boolean ): IRTerm
     for( const { sample, bits, nodes } of groups.values() )
     {
         if( nodes.length < 2 ) continue;
-        // For global pass (allowSmallInt === false), conservatively account for up to 16b avg var cost
-        // unless large constant; for local region pass, var is guaranteed 1-byte (12b).
-        const varBits = allowSmallInt ? VAR_BITS_1B : ( bits >= 25 ? 14 : 20 );
+        // 1-byte ints (17 bits inline) only save 5 bits per 1-byte var and LOSE 3 bits at dbn >= 128!
+        // Globally, only hoist ultra-hot 1-byte ints (>= 16 uses) so we never bloat the spine
+        // and push other variables across the 127 -> 128 De Bruijn cliff.
+        if( bits <= 17 )
+        {
+            const minCount = mode === "local_small" ? 9 : 16;
+            if( nodes.length < minCount ) continue;
+        }
+        const varBits = bits <= 17 ? VAR_BITS_1B : ( bits >= 25 ? 12 : 13 );
         const saving = ( bits - varBits ) * nodes.length - ( bits + BIND_OVERHEAD_BITS );
-        if( saving < MIN_SAVING_BITS ) continue;
+        const minSaving =
+            bits <= 17
+                ? ( mode === "local_small" ? 12 : 48 )
+                : ( bits <= 25 ? 24 : MIN_SAVING_BITS );
+        if( saving < minSaving ) continue;
         const sym = Symbol( typeof sample.value === "bigint" ? `c_${sample.value}` : "cbs" );
         toHoist.push({
             sym,
@@ -156,16 +166,17 @@ export function hoistFrequentConstantsAndReturnRoot( root: IRTerm ): IRTerm
 {
     if( root instanceof IRConst || root instanceof IRVar ) return root;
 
-    // Step 1: Region-local hoisting on each top-level let/case-constr RHS and final body.
-    // Keeps local constants (including 1-byte ints used >= 12x in one function) right next
-    // to their users so their de Bruijn indices stay well below 128!
+    // Step 1: Hoist very-frequent 1-byte ints locally inside individual regions
+    // (guaranteed 1-byte dbn < 128). Multi-byte constants are left to Step 2 so
+    // they are deduplicated ONCE across all regions and then sunk to their exact
+    // immediate dominator by downstream `scopeAndOrderBindingsAndReturnRoot`.
     let cur: IRTerm = root;
     while( true )
     {
         if( cur instanceof IRApp && cur.fn instanceof IRFunc && cur.fn.params.length === 1 )
         {
             const oldArg = cur.arg;
-            const newArg = hoistInRegion( oldArg, true );
+            const newArg = hoistInRegion( oldArg, "local_small" );
             if( newArg !== oldArg ) _modifyChildFromTo( cur, oldArg, newArg );
             cur = cur.fn.body;
             continue;
@@ -182,7 +193,7 @@ export function hoistFrequentConstantsAndReturnRoot( root: IRTerm ): IRTerm
             for( let i = 0; i < constr.fields.length; i++ )
             {
                 const oldF = constr.fields[i];
-                const newF = hoistInRegion( oldF, true );
+                const newF = hoistInRegion( oldF, "local_small" );
                 if( newF !== oldF ) _modifyChildFromTo( constr, oldF, newF );
             }
             cur = cur.continuations[0].body;
@@ -191,17 +202,17 @@ export function hoistFrequentConstantsAndReturnRoot( root: IRTerm ): IRTerm
         break;
     }
 
-    // Hoist constants repeated inside the entry body itself right above the entry body
     if( cur !== root )
     {
         const oldParent = cur.parent;
         if( oldParent )
         {
-            const newBody = hoistInRegion( cur, true );
+            const newBody = hoistInRegion( cur, "local_small" );
             if( newBody !== cur ) _modifyChildFromTo( oldParent, cur, newBody );
         }
     }
 
-    // Step 2: Cross-region pass for remaining multi-byte constants (>= 25 bits)
-    return hoistInRegion( root, false );
+    // Step 2: Unified cross-region pass for all multi-byte constants (>= 25 bits)
+    // and very-frequent 1-byte ints (>= 10 uses, placed at dbn < 128 by frequency order).
+    return hoistInRegion( root, "global_all" );
 }

@@ -53,6 +53,53 @@ export function etaReduceLambdasAndReturnRoot( term: IRTerm ): IRTerm
             const param = node.params[ lastIdx ];
             const body = node.body;
 
+            // 0. `\p0 ... pk -> case (constr 0 [p0, ..., pk]) [fn]` ⟶ `fn`
+            //    (handles both multi-param `IRFunc` and curried `IRFunc` chains).
+            //    Eliminates wrapper lambdas around pair/tuple/multi-arg case forwarding.
+            {
+                const curriedParams: symbol[] = [ ...node.params ];
+                let innerBody: IRTerm = body;
+                let anyTracedLam = Boolean( irMeta( node ).tracePoints?.length );
+                while( innerBody instanceof IRFunc && innerBody.params.length > 0 && !anyTracedLam )
+                {
+                    if( irMeta( innerBody ).tracePoints?.length ) { anyTracedLam = true; break; }
+                    curriedParams.push( ...innerBody.params );
+                    innerBody = innerBody.body;
+                }
+                if(
+                    !anyTracedLam
+                    && innerBody instanceof IRCase
+                    && innerBody.continuations.length === 1
+                    && innerBody.constrTerm instanceof IRConstr
+                    && Number( innerBody.constrTerm.index ) === 0
+                    && innerBody.constrTerm.fields.length === curriedParams.length
+                    && !( irMeta( innerBody ).tracePoints?.length )
+                    && !( irMeta( innerBody.constrTerm ).tracePoints?.length )
+                ) {
+                    const fields = innerBody.constrTerm.fields;
+                    let allMatch = true;
+                    for( let i = 0; i < curriedParams.length; i++ )
+                    {
+                        const f = fields[i];
+                        if( !( f instanceof IRVar ) || f.name !== curriedParams[i] || irMeta( f ).tracePoints?.length )
+                        {
+                            allMatch = false;
+                            break;
+                        }
+                    }
+                    const targetFn = innerBody.continuations[0];
+                    if(
+                        allMatch
+                        && ( targetFn instanceof IRFunc || isEagerSafeValue( targetFn, knownArities ) )
+                        && !curriedParams.some( p => referencesVar( targetFn, p ) )
+                    ) {
+                        _modifyChildFromTo( node.parent, node, targetFn );
+                        changed = true;
+                        return true;
+                    }
+                }
+            }
+
             if( !( body instanceof IRApp ) ) return undefined;
 
             // 1. `\... x -> f x` ⟶ `\... -> f` (or `f` if single param), when `x` not free in `f`
