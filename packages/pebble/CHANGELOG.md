@@ -2,6 +2,17 @@
 
 All notable changes to the **pebble compiler** (`@harmoniclabs/pebble`) are documented in this file.
 
+## v0.7.1
+
+Bugfix release fixing single-branch `IRCase` coalescing soundness and stale-binder hygiene in `coalesceSingleBranchCasesAndReturnRoot`.
+
+### Fixes
+
+- **Re-collect after `existingOuter` single-branch `IRCase` coalescing (`coalesceSingleBranchCasesAndReturnRoot`).**
+  When coalescing an inner `IRCase` into an enclosing `existingOuter` case on the same variable substituted `occ.cont.params -> outerParams` and removed the inner binders, continuing in the same pass could visit stale `byVar` entries referencing eliminated symbols (leaving unbound variables and crashing `RemoveUnusedVarsCtx`). The pass now returns immediately so the outer fixpoint loop (cap raised `8 -> 256`) re-collects fresh scopes/occurrences, and processes inner cases deepest-first with a shadowing guard.
+- **Arity tracking for `knownConstr0Fns` and `IRFunc` target normalization (`coalesceSingleBranchCasesAndReturnRoot`).**
+  Tracked exact function arities in `knownConstr0Fns` so partial applications are not treated as returning `Constr 0`, and normalized `target` out of `IRFunc` into `fn.body` before checking `existingOuter` and strict evaluation to preserve CBV order.
+
 ## v0.7.0
 
 `void <expr>;` statements with observable-effects-only optimization, default-on closed UPLC constant folding (4 KiB budget), generalized Plutus V3 IR/UPLC optimization passes, and IR/TIR scoping and recursion bug fixes.
