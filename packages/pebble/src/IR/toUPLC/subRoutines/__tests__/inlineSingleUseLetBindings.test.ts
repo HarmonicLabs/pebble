@@ -526,6 +526,38 @@ describe("inlineSingleUseLetBindings", () => {
         expect( containsVar( out, x ) ).toBe( false );
     });
 
+    test("inlines larger single-use constructor-returning function for case-of-known-constr fusion", () => {
+        const mkPair = Symbol("mkPair");
+        const x = Symbol("x");
+        const a = Symbol("a");
+        const b = Symbol("b");
+
+        // Build a >250-node body that returns `IRConstr(0, [acc, x])` directly.
+        // Plain-value single-use functions cap at 250 nodes, whereas direct-constr-returning
+        // functions inline up to 1500 nodes so `case (mkPair x) of [\a b -> ...]` fuses!
+        let acc: IRTerm = new IRVar( x );
+        for( let i = 0; i < 65; i++ )
+        {
+            acc = _ir_apps( IRNative.addInteger, acc, IRConst.int( 1n ) );
+        }
+        const fnBody = new IRFunc( [ x ], new IRConstr( 0, [ acc, new IRVar( x ) ] ) );
+        const arg = Symbol("arg");
+        const root = letApp(
+            mkPair,
+            fnBody,
+            new IRFunc(
+                [ arg ],
+                new IRCase(
+                    new IRApp( new IRVar( mkPair ), new IRVar( arg ) ),
+                    [ new IRFunc( [ a, b ], _ir_apps( IRNative.addInteger, new IRVar( a ), new IRVar( b ) ) ) ]
+                )
+            )
+        );
+
+        const out = inlineSingleUseLetBindingsAndReturnRoot( root );
+        expect( containsVar( out, mkPair ) ).toBe( false );
+    });
+
 });
 
 function countVar( term: IRTerm, sym: symbol ): number

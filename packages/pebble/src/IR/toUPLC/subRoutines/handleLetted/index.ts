@@ -1107,7 +1107,20 @@ function outermostFloatTargetBetween(
             {
                 // cannot leave the scope of a binder the value depends on
                 if( p.params.some( s => valueFreeVars.has( s ) ) ) { barrier = true; break; }
-                if( !pendingDispatch ) outermost = p;
+                // A single-branch `IRCase` continuation (`const { a, b } = expr`) or immediate
+                // `let` lambda (`(λx. body) rhs`) executes at most once per evaluation of its
+                // enclosing node — it is NOT a reusable closure or loop. Binding ABOVE it
+                // never reduces execution count, and wrapping an `IRCase` continuation in
+                // `(λv. \fields -> body) val` destroys the `IRCase(scrut, [IRFunc])` shape
+                // needed by downstream inlining, call-multiplicity, and hotness analyses.
+                const isSingleShotCaseCont =
+                    p.parent instanceof IRCase
+                    && p.parent.constrTerm !== p
+                    && isOnlyNonFailingBranch( p.parent, p );
+                const isImmediateLetLam =
+                    p.parent instanceof IRApp
+                    && p.parent.fn === p;
+                if( !pendingDispatch && !isSingleShotCaseCont && !isImmediateLetLam ) outermost = p;
             }
             else if( p instanceof IRRecursive )
             {

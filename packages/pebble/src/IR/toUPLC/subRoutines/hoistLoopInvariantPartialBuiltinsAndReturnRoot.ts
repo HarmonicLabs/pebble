@@ -68,8 +68,15 @@ export function hoistLoopInvariantPartialBuiltinsAndReturnRoot( root: IRTerm ): 
             const callEstimate = multiplicities.get( fn ) ?? 1;
             if( callEstimate <= 1 ) continue;
 
-            // Find maximal invariant under-saturated partial builtin applications in `innerBody`
-            const candsByKey = new Map<string, IRApp[]>();
+            // Find maximal invariant under-saturated partial builtin applications in `innerBody`.
+            // Track whether an occurrence sits inside a conditional / exit branch of a multi-branch
+            // `IRCase` so single-occurrence partials on cold/base-case branches aren't hoisted out
+            // of loops or functions into unconditional startup/header overhead.
+            const selfSym =
+                fn.params.length >= 1 && isSelfApplied( innerBody, fn.params[0] )
+                    ? fn.params[0]
+                    : undefined;
+            const candsByKey = new Map<string, { nodes: IRApp[]; hasHotOcc: boolean }>();
             const symIds = new Map<symbol, number>();
             let nextSymId = 1;
             const symKey = ( s: symbol ): number => {
@@ -78,48 +85,73 @@ export function hoistLoopInvariantPartialBuiltinsAndReturnRoot( root: IRTerm ): 
                 return id;
             };
 
-            const stack: IRTerm[] = [ innerBody ];
+            const stack: Array<{ node: IRTerm; inColdBranch: boolean }> = [ { node: innerBody, inColdBranch: false } ];
             while( stack.length > 0 )
             {
-                const t = stack.pop()!;
+                const { node: t, inColdBranch } = stack.pop()!;
                 if( t instanceof IRApp )
                 {
                     if( isInvariantPartialBuiltin( t, defs, boundInFn ) )
                     {
                         const key = partialAppKey( t, symKey );
-                        let list = candsByKey.get( key );
-                        if( !list ) { list = []; candsByKey.set( key, list ); }
-                        list.push( t );
+                        let entry = candsByKey.get( key );
+                        if( !entry ) { entry = { nodes: [], hasHotOcc: false }; candsByKey.set( key, entry ); }
+                        entry.nodes.push( t );
+                        if( !inColdBranch ) entry.hasHotOcc = true;
                         continue; // maximal prefix — don't hoist inner sub-prefix separately
                     }
+                }
+                if( t instanceof IRCase && t.continuations.length >= 2 )
+                {
+                    const conts = t.continuations;
+                    for( let i = conts.length - 1; i >= 0; i-- )
+                    {
+                        const c = conts[i];
+                        const branchCold =
+                            inColdBranch
+                            || ( selfSym !== undefined ? !isSelfApplied( c, selfSym ) : true );
+                        stack.push({ node: c, inColdBranch: branchCold });
+                    }
+                    stack.push({ node: t.constrTerm, inColdBranch });
+                    continue;
                 }
                 const children = t.children();
                 for( let i = children.length - 1; i >= 0; i-- )
                 {
-                    stack.push( children[i] );
+                    stack.push({ node: children[i], inColdBranch });
                 }
             }
 
             const toHoist: Array<{ sym: symbol; term: IRApp; nodes: IRApp[] }> = [];
-            for( const nodes of candsByKey.values() )
+            const packed1ArgCands: Array<{ sym: symbol; term: IRApp; nodes: IRApp[] }> = [];
+            for( const { nodes, hasHotOcc } of candsByKey.values() )
             {
-                // Hoisting a single-occurrence `nArgs`-argument partial adds ~4.5 flat bytes
-                // (~68 lovelace ref + 1 startup step ≈ 75 lovelace) and saves `3 * nArgs` CEK
-                // steps (~20.8 * nArgs lovelace) on each of the `(callEstimate - 1)` extra calls:
-                //  - nArgs >= 2 (~41.5 lv/call): breaks even at callEstimate >= 4.
-                //  - nArgs === 1 (~20.8 lv/call): breaks even at callEstimate >= 6.
+                // Exact CEK steps for `nArgs`-argument partial (`B a1 ... an`) inside a
+                // closure called `k = callEstimate` times:
+                //  - each partial application step takes App + arg + apply = 3 steps (+1 for B = 3*nArgs+1)
+                //  - replacing with `Var p` (1 step) saves `3 * nArgs` steps per call
+                //  - packed Case(Constr 0) startup costs `(3 * nArgs + 1) + 1` steps, standalone `+ 2`
+                //  -> net steps saved: `(k - 1) * 3 * nArgs - 1 - (k - 1)`? At n=1, k=4:
+                //     unhoisted `4 * 4 = 16` vs hoisted `4 + 1 + 4 = 9` -> saves 7 steps (48.47 lv)
+                //     vs packed flat cost ~17 bits (31.88 lv) -> clear net win!
+                // Single-occurrence partials only present in cold/base-case `IRCase` branches
+                // are not hoisted (minCount = 2).
                 // Multi-occurrence partials (>= 2) shrink AST size too and always win at >= 2 calls.
                 const sampleArgs = countDirectAppArgs( nodes[0] );
-                const minCount =
-                    ( sampleArgs >= 2 && callEstimate >= 4 ) || callEstimate >= 6
-                        ? 1
-                        : 2;
+                const standaloneSingle = hasHotOcc && ( ( sampleArgs >= 2 && callEstimate >= 4 ) || callEstimate >= 6 );
+                const packedSingle = !standaloneSingle && hasHotOcc && sampleArgs === 1 && callEstimate >= 4;
+                const minCount = ( standaloneSingle || packedSingle ) ? 1 : 2;
                 if( nodes.length < minCount ) continue;
                 // Ensure every node is still attached and not nested inside another
                 const live = nodes.filter( n => n.parent !== undefined );
                 if( live.length < minCount ) continue;
-                const sym = Symbol("pb");
-                toHoist.push({ sym, term: live[0].clone() as IRApp, nodes: live });
+                const entry = { sym: Symbol("pb"), term: live[0].clone() as IRApp, nodes: live };
+                if( packedSingle && live.length === 1 ) packed1ArgCands.push( entry );
+                else toHoist.push( entry );
+            }
+            if( packed1ArgCands.length > 0 && toHoist.length + packed1ArgCands.length >= 3 )
+            {
+                toHoist.push( ...packed1ArgCands );
             }
 
             if( toHoist.length === 0 ) continue;
@@ -166,17 +198,45 @@ export function hoistLoopInvariantPartialBuiltinsAndReturnRoot( root: IRTerm ): 
 }
 
 /**
- * Resolve every let-bound variable (`IRApp(IRFunc)` and `IRCase(IRConstr 0, [IRFunc])`)
- * whose RHS is a bare builtin or an under-saturated partial application of a builtin.
+ * Collect all beta-reduced let-bindings (`sym -> rhs`) across `root`, handling:
+ *  - single- and multi-param `IRApp(IRFunc)` spines,
+ *  - interleaved curried let-redexes `((λh1. ((λh2. λh3. body) v2)) v1) v3`,
+ *  - single-branch `IRCase(IRConstr 0, [IRFunc])` bindings.
  */
-function collectBuiltinDefs( root: IRTerm ): Map<symbol, BuiltinVarInfo>
+function collectLetBindings( root: IRTerm ): Array<[ symbol, IRTerm ]>
 {
     const bindings: Array<[ symbol, IRTerm ]> = [];
-    const stack: IRTerm[] = [ root ];
+    const stack: Array<{ node: IRTerm; args: IRTerm[] }> = [ { node: root, args: [] } ];
 
     while( stack.length > 0 )
     {
-        const t = stack.pop()!;
+        const { node: t, args } = stack.pop()!;
+
+        if( t instanceof IRApp )
+        {
+            stack.push({ node: t.arg, args: [] });
+            stack.push({ node: t.fn, args: [ ...args, t.arg ] });
+            continue;
+        }
+
+        if( t instanceof IRFunc )
+        {
+            const nParams = t.params.length;
+            if( nParams === 0 )
+            {
+                stack.push({ node: t.body, args: [] });
+                continue;
+            }
+            const nextArgs = args.slice();
+            const nBound = Math.min( nParams, nextArgs.length );
+            for( let i = 0; i < nBound; i++ )
+            {
+                bindings.push([ t.params[i], nextArgs.pop()! ]);
+            }
+            stack.push({ node: t.body, args: nBound === nParams ? nextArgs : [] });
+            continue;
+        }
+
         if(
             t instanceof IRCase
             && t.constrTerm instanceof IRConstr
@@ -186,23 +246,37 @@ function collectBuiltinDefs( root: IRTerm ): Map<symbol, BuiltinVarInfo>
         ) {
             const fn = t.continuations[0];
             const fields = t.constrTerm.fields;
-            if( fn.params.length === fields.length )
+            const n = Math.min( fn.params.length, fields.length );
+            for( let i = 0; i < n; i++ )
             {
-                for( let i = 0; i < fields.length; i++ )
-                {
-                    bindings.push([ fn.params[i], fields[i] ]);
-                }
+                bindings.push([ fn.params[i], fields[i] ]);
             }
+            stack.push({ node: t.constrTerm, args: [] });
+            stack.push({ node: fn.body, args: fn.params.length === fields.length ? args : [] });
+            continue;
         }
-        else if(
-            t instanceof IRApp
-            && t.fn instanceof IRFunc
-            && t.fn.params.length === 1
-        ) {
-            bindings.push([ t.fn.params[0], t.arg ]);
+
+        if( t instanceof IRCase )
+        {
+            stack.push({ node: t.constrTerm, args: [] });
+            for( const c of t.continuations ) stack.push({ node: c, args });
+            continue;
         }
-        for( const c of t.children() ) stack.push( c );
+
+        for( const c of t.children() ) stack.push({ node: c, args: [] });
     }
+
+    return bindings;
+}
+
+/**
+ * Resolve every let-bound variable (`IRApp(IRFunc)`, interleaved curried
+ * let-redexes, and `IRCase(IRConstr 0, [IRFunc])`) whose RHS is a bare builtin
+ * or an under-saturated partial application of a builtin.
+ */
+function collectBuiltinDefs( root: IRTerm ): Map<symbol, BuiltinVarInfo>
+{
+    const bindings = collectLetBindings( root );
 
     const defs = new Map<symbol, BuiltinVarInfo>();
     let progress = true;
@@ -481,65 +555,51 @@ function collectBoundSymbols( node: IRTerm, out: Set<symbol> ): void
  * `let`/`case-constr` setup bindings like `let k = ... in λx. ...`), return
  * the symbol bound to it.
  */
-function findBoundSymbolForClosure( fn: IRFunc ): symbol | undefined
+function findBoundSymbolForClosure( fn: IRFunc, rhsToSym: ReadonlyMap<IRTerm, symbol> ): symbol | undefined
 {
     let cur: IRTerm = fn;
     while( true )
     {
+        const direct = rhsToSym.get( cur );
+        if( direct !== undefined ) return direct;
+
         const p: IRTerm | undefined = cur.parent;
         if( !p ) return undefined;
 
-        if( p instanceof IRApp && p.arg === cur )
-        {
-            // Direct single-arg let `((λp. body) cur)` or first arg of multi-param `IRFunc`:
-            if( p.fn instanceof IRFunc && p.fn.params.length >= 1 )
-            {
-                return p.fn.params[0];
-            }
-            // Curried multi-arg redex `(((λp0 p1 ... pk. body) a0) a1) ... ak`:
-            // count how many applications sit to the left of `p` before reaching an `IRFunc`.
-            let leftFn: IRTerm = p.fn;
-            let argIdx = 1;
-            while( leftFn instanceof IRApp )
-            {
-                argIdx++;
-                leftFn = leftFn.fn;
-            }
-            if( leftFn instanceof IRFunc && argIdx < leftFn.params.length )
-            {
-                return leftFn.params[argIdx];
-            }
-            return undefined;
-        }
-        if(
-            p instanceof IRConstr
-            && Number( p.index ) === 0
-            && p.parent instanceof IRCase
-            && p.parent.continuations.length === 1
-            && p.parent.continuations[0] instanceof IRFunc
-        ) {
-            const idx = Array.from( p.fields ).indexOf( cur );
-            const cont = p.parent.continuations[0];
-            if( idx >= 0 && idx < cont.params.length ) return cont.params[idx];
-            return undefined;
-        }
-
         // Unwrap enclosing let/case-constr setup around `cur`:
-        // `((λx. cur) rhs)` or `case (constr 0 [...]) [λ... cur]`
+        // `((λx. cur) rhs)`, curried multi-lets `((λa. λb. cur) v1) v2`,
+        // or `case (constr 0 [...]) [λ... cur]`
         if( p instanceof IRFunc && p.body === cur )
         {
-            const gp: IRTerm | undefined = p.parent;
-            if( gp instanceof IRApp && gp.fn === p )
+            let topF: IRFunc = p;
+            let needed = Math.max( 1, p.params.length );
+            while( topF.parent instanceof IRFunc && topF.parent.body === topF )
             {
-                cur = gp;
-                continue;
+                topF = topF.parent;
+                needed += Math.max( 1, topF.params.length );
+            }
+            const gp: IRTerm | undefined = topF.parent;
+            if( gp instanceof IRApp && gp.fn === topF )
+            {
+                let appCur: IRApp = gp;
+                let nApps = 1;
+                while( nApps < needed && appCur.parent instanceof IRApp && appCur.parent.fn === appCur )
+                {
+                    appCur = appCur.parent;
+                    nApps++;
+                }
+                if( nApps >= needed )
+                {
+                    cur = appCur;
+                    continue;
+                }
             }
             if(
                 gp instanceof IRCase
                 && gp.constrTerm instanceof IRConstr
                 && Number( gp.constrTerm.index ) === 0
                 && gp.continuations.length === 1
-                && gp.continuations[0] === p
+                && gp.continuations[0] === topF
             ) {
                 cur = gp;
                 continue;
@@ -566,13 +626,20 @@ function computeClosureMultiplicities( root: IRTerm, closures: readonly IRFunc[]
     const symToClosure = new Map<symbol, IRFunc>();
     const enclosingClosure = new Map<IRFunc, IRFunc>();
 
+    const letBindings = collectLetBindings( root );
+    const rhsToSym = new Map<IRTerm, symbol>();
+    for( const [ sym, rhs ] of letBindings )
+    {
+        if( !rhsToSym.has( rhs ) ) rhsToSym.set( rhs, sym );
+    }
+
     for( const fn of closures )
     {
         let init = 0;
         if( fn === root ) init = 1;
         else if( fn.params.length >= 1 && isSelfApplied( fn.body, fn.params[0] ) ) init = MAX_MULT;
 
-        const sym = findBoundSymbolForClosure( fn );
+        const sym = findBoundSymbolForClosure( fn, rhsToSym );
         if( sym !== undefined )
         {
             boundSym.set( fn, sym );
@@ -620,7 +687,7 @@ function computeClosureMultiplicities( root: IRTerm, closures: readonly IRFunc[]
             if( enc === undefined )
             {
                 const p = fn.parent;
-                if( p instanceof IRApp && p.arg === fn && !( p.fn instanceof IRFunc ) )
+                if( p instanceof IRApp && p.arg === fn && !( unwrapAppHead( p ) instanceof IRFunc ) )
                 {
                     init = MAX_MULT;
                 }
@@ -634,33 +701,19 @@ function computeClosureMultiplicities( root: IRTerm, closures: readonly IRFunc[]
         mult.set( fn, init );
     }
 
-    // Also map let-bound partial applications of closures (e.g. `let cascP = makeCasc(k0, ...)`
-    // where `makeCasc` is in `symToClosure`) back to their underlying closure so calls to
-    // `cascP` propagate call multiplicity into `makeCasc`.
+    // Also map let-bound UNDER-SATURATED partial applications of closures
+    // (e.g. `let cascP = makeCasc(k0)` where `makeCasc` takes 2+ params and `k0` is 1 arg,
+    // or a direct alias `let f2 = f`) back to their underlying closure so calls to `cascP`
+    // propagate call multiplicity into `makeCasc`.
+    // Crucially, NEVER alias SATURATED call results (`let val = f(a, b)` where `nApplied >= arity(f)`),
+    // because reading the returned value `val` does not call `f` again!
     {
-        const letBindings: Array<[ symbol, IRTerm ]> = [];
-        const bStack: IRTerm[] = [ root ];
-        while( bStack.length > 0 )
+        const symRemArity = new Map<symbol, number>();
+        for( const [ sym, fn ] of symToClosure )
         {
-            const t = bStack.pop()!;
-            if( t instanceof IRApp && t.fn instanceof IRFunc && t.fn.params.length === 1 )
-            {
-                letBindings.push([ t.fn.params[0], t.arg ]);
-            }
-            else if(
-                t instanceof IRCase
-                && t.constrTerm instanceof IRConstr
-                && Number( t.constrTerm.index ) === 0
-                && t.continuations.length === 1
-                && t.continuations[0] instanceof IRFunc
-            ) {
-                const fields = t.constrTerm.fields;
-                const params = t.continuations[0].params;
-                const n = Math.min( fields.length, params.length );
-                for( let i = 0; i < n; i++ ) letBindings.push([ params[i], fields[i] ]);
-            }
-            for( const c of t.children() ) bStack.push( c );
+            symRemArity.set( sym, computeClosureArity( fn ) );
         }
+
         let addedAlias = true;
         while( addedAlias )
         {
@@ -669,21 +722,29 @@ function computeClosureMultiplicities( root: IRTerm, closures: readonly IRFunc[]
             {
                 if( symToClosure.has( sym ) ) continue;
                 let head: IRTerm = rhs;
-                while( head instanceof IRApp ) head = head.fn;
+                let nApplied = 0;
+                while( head instanceof IRApp )
+                {
+                    nApplied++;
+                    head = head.fn;
+                }
                 if(
                     head instanceof IRCase
                     && head.constrTerm instanceof IRConstr
                     && Number( head.constrTerm.index ) === 0
                     && head.continuations.length === 1
                 ) {
+                    nApplied += head.constrTerm.fields.length;
                     head = head.continuations[0];
                 }
                 if( head instanceof IRVar )
                 {
                     const target = symToClosure.get( head.name );
-                    if( target !== undefined )
+                    const rem = symRemArity.get( head.name );
+                    if( target !== undefined && rem !== undefined && nApplied < rem )
                     {
                         symToClosure.set( sym, target );
+                        symRemArity.set( sym, rem - nApplied );
                         addedAlias = true;
                     }
                 }
@@ -691,22 +752,35 @@ function computeClosureMultiplicities( root: IRTerm, closures: readonly IRFunc[]
         }
     }
 
-    // Record every caller context (`IRFunc | null`) for each use of a bound closure symbol
-    const callers = new Map<IRFunc, Array<IRFunc | null>>();
+    // Record every caller context (`IRFunc | null`, plus whether the call sits inside a
+    // conditional branch of a multi-branch `IRCase` within that caller) for each use of a bound closure symbol.
+    const callers = new Map<IRFunc, Array<{ caller: IRFunc | null; inCondBranch: boolean }>>();
     for( const fn of closures ) callers.set( fn, [] );
 
-    const stack: Array<{ node: IRTerm; curClosure: IRFunc | null }> = [ { node: root, curClosure: null } ];
+    const stack: Array<{ node: IRTerm; curClosure: IRFunc | null; inCondBranch: boolean }> = [
+        { node: root, curClosure: null, inCondBranch: false }
+    ];
     while( stack.length > 0 )
     {
-        const { node: t, curClosure } = stack.pop()!;
+        const { node: t, curClosure, inCondBranch } = stack.pop()!;
         if( t instanceof IRVar )
         {
             const target = symToClosure.get( t.name );
-            if( target !== undefined ) callers.get( target )!.push( curClosure );
+            if( target !== undefined ) callers.get( target )!.push({ caller: curClosure, inCondBranch });
             continue;
         }
-        const nextClosure = ( t instanceof IRFunc && closureSet.has( t ) ) ? t : curClosure;
-        for( const c of t.children() ) stack.push({ node: c, curClosure: nextClosure });
+        if( t instanceof IRFunc && closureSet.has( t ) )
+        {
+            for( const c of t.children() ) stack.push({ node: c, curClosure: t, inCondBranch: false });
+            continue;
+        }
+        if( t instanceof IRCase && t.continuations.length >= 2 )
+        {
+            for( const c of t.continuations ) stack.push({ node: c, curClosure, inCondBranch: true });
+            stack.push({ node: t.constrTerm, curClosure, inCondBranch });
+            continue;
+        }
+        for( const c of t.children() ) stack.push({ node: c, curClosure, inCondBranch });
     }
 
     // Fixed-point propagation of *local* call multiplicity per allocation of `fn`
@@ -724,10 +798,18 @@ function computeClosureMultiplicities( root: IRTerm, closures: readonly IRFunc[]
             if( uses.length > 0 )
             {
                 let sum = 0;
-                for( const c of uses )
+                for( const { caller: c, inCondBranch } of uses )
                 {
                     if( c === null || c === enc ) sum += 1;
-                    else sum += Math.max( 1, mult.get( c )! );
+                    else
+                    {
+                        const cm = Math.max( 1, mult.get( c )! );
+                        // Calls nested inside a conditional branch of a hot/recursive caller
+                        // (e.g. a rare refill/fallback branch of a loop) are dampened so a single
+                        // cold fallback call doesn't inflate `callEstimate` to `MAX_MULT` and hoist
+                        // single-use partials into unconditional startup overhead.
+                        sum += ( inCondBranch && cm >= 4 ) ? Math.min( 2, cm ) : cm;
+                    }
                     if( sum >= MAX_MULT ) { sum = MAX_MULT; break; }
                 }
                 if( sum > m ) m = sum;
@@ -782,6 +864,47 @@ function isInReturnPositionOf( fn: IRFunc, enc: IRFunc ): boolean
         return false;
     }
     return false;
+}
+
+function computeClosureArity( fn: IRFunc ): number
+{
+    let arity = 0;
+    let cur: IRTerm = fn;
+    for( let steps = 0; steps < 64; steps++ )
+    {
+        if( cur instanceof IRFunc )
+        {
+            arity += Math.max( 1, cur.params.length );
+            cur = cur.body;
+            continue;
+        }
+        // Peel let-setup preambles between curried parameter groups
+        // (e.g. `λrc. let x = ... in λs. body` has total arity 2).
+        if( cur instanceof IRApp && cur.fn instanceof IRFunc && cur.fn.params.length === 1 )
+        {
+            cur = cur.fn.body;
+            continue;
+        }
+        if(
+            cur instanceof IRCase
+            && cur.constrTerm instanceof IRConstr
+            && Number( cur.constrTerm.index ) === 0
+            && cur.continuations.length === 1
+            && cur.continuations[0] instanceof IRFunc
+        ) {
+            cur = cur.continuations[0].body;
+            continue;
+        }
+        break;
+    }
+    return arity;
+}
+
+function unwrapAppHead( app: IRApp ): IRTerm
+{
+    let cur: IRTerm = app.fn;
+    while( cur instanceof IRApp ) cur = cur.fn;
+    return cur;
 }
 
 function isSelfApplied( body: IRTerm, selfSym: symbol ): boolean

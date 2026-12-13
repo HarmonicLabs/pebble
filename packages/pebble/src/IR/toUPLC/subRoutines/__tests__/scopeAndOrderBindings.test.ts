@@ -363,4 +363,103 @@ describe("scopeAndOrderBindingsAndReturnRoot", () => {
         expect( r2.budgetSpent.cpu ).toBeLessThanOrEqual( r1.budgetSpent.cpu );
     });
 
+    test("cascades pure total bindings past consecutive impure lets and multi-branch guard IRCase", () => {
+        const d = Symbol("d");
+        const bs = Symbol("bs");
+        const p1 = Symbol("p1");
+        const p2 = Symbol("p2");
+        const p3 = Symbol("p3");
+
+        // \d ->
+        //   let p1 = quotientInteger(1000000, 7)      -- pure total (non-zero literal divisor)
+        //   let p2 = addInteger(p1, p1)               -- pure total
+        //   let p3 = multiplyInteger(p2, p2)          -- pure total
+        //   let bs = unBData(d)                       -- impure (can fail!)
+        //   in case (equalsInteger (lengthOfByteString bs) 4) [ 0, p3 + p2 + p1 ]
+        // On invalid length (!= 4), p1/p2/p3 must cascade past `unBData` AND past the guard!
+        const root = new IRFunc(
+            [ d ],
+            letBind(
+                p1,
+                _ir_apps( IRNative.quotientInteger, IRConst.int( 1000000n ), IRConst.int( 7n ) ),
+                letBind(
+                    p2,
+                    _ir_apps( IRNative.addInteger, new IRVar( p1 ), new IRVar( p1 ) ),
+                    letBind(
+                        p3,
+                        _ir_apps( IRNative.multiplyInteger, new IRVar( p2 ), new IRVar( p2 ) ),
+                        letBind(
+                            bs,
+                            new IRApp( IRNative.unBData, new IRVar( d ) ),
+                            new IRCase(
+                                _ir_apps( IRNative.equalsInteger, new IRApp( IRNative.lengthOfByteString, new IRVar( bs ) ), IRConst.int( 4n ) ),
+                                [
+                                    IRConst.int( 0n ),
+                                    _ir_apps( IRNative.addInteger, new IRVar( p3 ), _ir_apps( IRNative.addInteger, new IRVar( p2 ), new IRVar( p1 ) ) )
+                                ]
+                            )
+                        )
+                    )
+                )
+            )
+        );
+
+        const origUplc = ToUplcCtx.root().convert( root.clone() );
+        const out = scopeAndOrderBindingsAndReturnRoot( root );
+        const optUplc = ToUplcCtx.root().convert( out );
+
+        const { DataB } = require("@harmoniclabs/plutus-data");
+        const badArg = UPLCConst.data( new DataB( new Uint8Array([ 1, 2 ]) ) );
+        const goodArg = UPLCConst.data( new DataB( new Uint8Array([ 1, 2, 3, 4 ]) ) );
+
+        const rBad1 = Machine.eval( new Application( origUplc, badArg ) );
+        const rBad2 = Machine.eval( new Application( optUplc, badArg ) );
+        expect( rBad2.result ).toEqual( rBad1.result );
+        expect( ( rBad2.result as any ).value ).toBe( 0n );
+        // Pure bindings sank past the guard -> not evaluated on the false branch!
+        expect( rBad2.budgetSpent.cpu ).toBeLessThan( rBad1.budgetSpent.cpu );
+
+        const rGood1 = Machine.eval( new Application( origUplc, goodArg ) );
+        const rGood2 = Machine.eval( new Application( optUplc, goodArg ) );
+        expect( rGood2.result ).toEqual( rGood1.result );
+    });
+
+    test("eliminates trivial IRVar aliases in safe spine segments and preserves semantics under deep outer-scope ordering", () => {
+        const x = Symbol("x");
+        const syms: symbol[] = [];
+        for( let i = 0; i < 60; i++ ) syms.push( Symbol( `v${i}` ) );
+        const alias1 = Symbol("alias1");
+        const alias2 = Symbol("alias2");
+
+        // Build a 60-binding spine with trivial aliases (`alias1 = v0`, `alias2 = alias1`)
+        // plus an early small constant `v0 = 128` pinned by 1 early user and used late.
+        let body: IRTerm = _ir_apps(
+            IRNative.addInteger,
+            new IRVar( x ),
+            _ir_apps( IRNative.addInteger, new IRVar( alias2 ), new IRVar( syms[59] ) )
+        );
+        body = new IRFunc( [ x ], body );
+        body = letBind( alias2, new IRVar( alias1 ), body );
+        body = letBind( alias1, new IRVar( syms[0] ), body );
+        for( let i = 59; i >= 2; i-- )
+        {
+            const rhs = i % 7 === 0
+                ? _ir_apps( IRNative.addInteger, new IRVar( syms[ i - 1 ] ), new IRVar( syms[0] ) )
+                : _ir_apps( IRNative.addInteger, new IRVar( syms[ i - 1 ] ), IRConst.int( BigInt( i ) ) );
+            body = letBind( syms[i], rhs, body );
+        }
+        body = letBind( syms[1], _ir_apps( IRNative.addInteger, new IRVar( syms[0] ), IRConst.int( 1n ) ), body );
+        body = letBind( syms[0], IRConst.int( 128n ), body );
+
+        const origUplc = ToUplcCtx.root().convert( body.clone() );
+        const out = scopeAndOrderBindingsAndReturnRoot( body );
+        const optUplc = ToUplcCtx.root().convert( out );
+
+        const r1 = Machine.eval( new Application( origUplc, UPLCConst.int( 42n ) ) );
+        const r2 = Machine.eval( new Application( optUplc, UPLCConst.int( 42n ) ) );
+        expect( r2.result ).toEqual( r1.result );
+        // Trivial aliases eliminated + independent bindings packed
+        expect( r2.budgetSpent.cpu ).toBeLessThan( r1.budgetSpent.cpu );
+    });
+
 });

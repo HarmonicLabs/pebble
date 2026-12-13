@@ -1,4 +1,5 @@
 import { IRApp, _ir_apps } from "../../../IRNodes/IRApp";
+import { IRCase } from "../../../IRNodes/IRCase";
 import { IRConst } from "../../../IRNodes/IRConst";
 import { IRFunc } from "../../../IRNodes/IRFunc";
 import { IRNative } from "../../../IRNodes/IRNative";
@@ -330,6 +331,268 @@ describe("hoistLoopInvariantPartialBuiltinsAndReturnRoot", () => {
         const r2 = Machine.eval( new Application( optUplc, UPLCConst.int( 3 ) ) );
         expect( r2.result ).toEqual( r1.result );
         // `multiplyInteger(95232)` hoisted outside the inner `\x` lambda -> strictly fewer CPU steps!
+        expect( r2.budgetSpent.cpu ).toBeLessThan( r1.budgetSpent.cpu );
+    });
+
+    test("resolves partial builtins bound in multi-param IRFunc spines (regression)", () => {
+        const andF = Symbol("andF");
+        const mask = Symbol("mask");
+        const helper = Symbol("helper");
+        const k = Symbol("k");
+        const x = Symbol("x");
+        const a = Symbol("a");
+
+        // (((λandF mask helper. \a -> helper 1 a + helper 2 a + helper 3 a + helper 4 a + helper 5 a + helper 6 a)
+        //     (andByteString false))
+        //     #0f0f)
+        //     (\k x -> appendByteString(andF(mask, x), andF(mask, x)))
+        const maskBytes = new Uint8Array([ 0x0f, 0x0f ]);
+        const helperBody = new IRFunc(
+            [ k, x ],
+            _ir_apps(
+                IRNative.appendByteString,
+                _ir_apps( new IRVar( andF ), new IRVar( mask ), new IRVar( x ) ),
+                _ir_apps( IRNative.sliceByteString, new IRVar( k ), IRConst.int( 2 ), new IRVar( x ) )
+            )
+        );
+        const call = ( n: number ) => _ir_apps( new IRVar( helper ), IRConst.int( n ), new IRVar( a ) );
+        const mainBody = new IRFunc(
+            [ a ],
+            _ir_apps(
+                IRNative.appendByteString,
+                _ir_apps( IRNative.appendByteString, call( 0 ), call( 1 ) ),
+                _ir_apps(
+                    IRNative.appendByteString,
+                    _ir_apps( IRNative.appendByteString, call( 0 ), call( 1 ) ),
+                    _ir_apps( IRNative.appendByteString, call( 0 ), call( 1 ) )
+                )
+            )
+        );
+        const root = _ir_apps(
+            new IRFunc(
+                [ andF, mask ],
+                new IRApp( new IRFunc( [ helper ], mainBody ), helperBody )
+            ),
+            new IRApp( IRNative.andByteString, IRConst.bool( false ) ),
+            IRConst.bytes( maskBytes )
+        );
+
+        const origUplc = ToUplcCtx.root().convert( root.clone() );
+        const out = hoistLoopInvariantPartialBuiltinsAndReturnRoot( root );
+        const optUplc = ToUplcCtx.root().convert( out );
+
+        const arg = UPLCConst.byteString( new Uint8Array([ 0xff, 0xaa ]) );
+        const r1 = Machine.eval( new Application( origUplc, arg ) );
+        const r2 = Machine.eval( new Application( optUplc, arg ) );
+        expect( r2.result ).toEqual( r1.result );
+        // `andF mask` must be hoisted out of `helper` even though `andF` is bound via a 3-param IRFunc!
+        expect( r2.budgetSpent.cpu ).toBeLessThan( r1.budgetSpent.cpu );
+    });
+
+    test("resolves partial builtins and closures bound in interleaved curried let-redexes (regression)", () => {
+        const h1 = Symbol("h1");
+        const andF = Symbol("andF");
+        const mask = Symbol("mask");
+        const helper = Symbol("helper");
+        const k = Symbol("k");
+        const x = Symbol("x");
+        const a = Symbol("a");
+
+        // Interleaved curried let-redex:
+        //   (((λh1. ((λmask. λandF. ((λhelper. main) helperBody)) #0f0f)) #ff) (andByteString false))
+        // `andF` is bound by an outer app passing THROUGH `λh1` and `λmask`.
+        const helperBody = new IRFunc(
+            [ k, x ],
+            _ir_apps(
+                IRNative.appendByteString,
+                _ir_apps( new IRVar( andF ), new IRVar( mask ), new IRVar( x ) ),
+                _ir_apps( IRNative.sliceByteString, new IRVar( k ), IRConst.int( 2 ), new IRVar( h1 ) )
+            )
+        );
+        const call = ( n: number ) => _ir_apps( new IRVar( helper ), IRConst.int( n ), new IRVar( a ) );
+        const mainBody = new IRFunc(
+            [ a ],
+            _ir_apps(
+                IRNative.appendByteString,
+                _ir_apps( IRNative.appendByteString, call( 0 ), call( 1 ) ),
+                _ir_apps(
+                    IRNative.appendByteString,
+                    _ir_apps( IRNative.appendByteString, call( 0 ), call( 1 ) ),
+                    _ir_apps( IRNative.appendByteString, call( 0 ), call( 1 ) )
+                )
+            )
+        );
+        const root = new IRApp(
+            new IRApp(
+                new IRFunc(
+                    [ h1 ],
+                    new IRApp(
+                        new IRFunc(
+                            [ mask ],
+                            new IRFunc(
+                                [ andF ],
+                                new IRApp( new IRFunc( [ helper ], mainBody ), helperBody )
+                            )
+                        ),
+                        IRConst.bytes( new Uint8Array([ 0x0f, 0x0f ]) )
+                    )
+                ),
+                IRConst.bytes( new Uint8Array([ 0xff, 0xff ]) )
+            ),
+            new IRApp( IRNative.andByteString, IRConst.bool( false ) )
+        );
+
+        const origUplc = ToUplcCtx.root().convert( root.clone() );
+        const out = hoistLoopInvariantPartialBuiltinsAndReturnRoot( root );
+        const optUplc = ToUplcCtx.root().convert( out );
+
+        const arg = UPLCConst.byteString( new Uint8Array([ 0xff, 0xaa ]) );
+        const r1 = Machine.eval( new Application( origUplc, arg ) );
+        const r2 = Machine.eval( new Application( optUplc, arg ) );
+        expect( r2.result ).toEqual( r1.result );
+        expect( r2.budgetSpent.cpu ).toBeLessThan( r1.budgetSpent.cpu );
+    });
+
+    test("does NOT alias saturated call results back to callee closure (prevents false callEstimate inflation)", () => {
+        const f = Symbol("f");
+        const x = Symbol("x");
+        const res = Symbol("res");
+        const inp = Symbol("inp");
+
+        // let f = \x -> sliceByteString(1, 2, x)   (arity 1; called ONCE as saturated `let res = f(inp)`)
+        // `res` is read 6 times as a value — previously `symToClosure` aliased `res -> f`,
+        // falsely inflating `callEstimate(f)` to 7 and hoisting `sliceByteString(1, 2)`!
+        const fDef = new IRFunc(
+            [ x ],
+            _ir_apps( IRNative.sliceByteString, IRConst.int( 1 ), IRConst.int( 2 ), new IRVar( x ) )
+        );
+        let uses: IRTerm = new IRVar( res );
+        for( let i = 0; i < 5; i++ )
+        {
+            uses = _ir_apps( IRNative.appendByteString, uses, new IRVar( res ) );
+        }
+        const root = new IRApp(
+            new IRFunc(
+                [ f ],
+                new IRFunc(
+                    [ inp ],
+                    new IRApp(
+                        new IRFunc( [ res ], uses ),
+                        new IRApp( new IRVar( f ), new IRVar( inp ) )
+                    )
+                )
+            ),
+            fDef
+        );
+
+        const origUplc = ToUplcCtx.root().convert( root.clone() );
+        const out = hoistLoopInvariantPartialBuiltinsAndReturnRoot( root );
+        const optUplc = ToUplcCtx.root().convert( out );
+
+        const arg = UPLCConst.byteString( new Uint8Array([ 1, 2, 3, 4 ]) );
+        const r1 = Machine.eval( new Application( origUplc, arg ) );
+        const r2 = Machine.eval( new Application( optUplc, arg ) );
+        expect( r2.result ).toEqual( r1.result );
+        // Single-call `f` must NOT gain useless startup hoisting overhead
+        expect( r2.budgetSpent.cpu ).toEqual( r1.budgetSpent.cpu );
+    });
+
+    test("dampens conditional-branch calls inside recursive loops to avoid hoisting rare fallback helpers", () => {
+        const fallback = Symbol("fallback");
+        const loop = Symbol("loop");
+        const self = Symbol("self");
+        const s = Symbol("s");
+        const n = Symbol("n");
+        const x = Symbol("x");
+        const arg = Symbol("arg");
+
+        // let fallback = \x -> sliceByteString(1, 2, x)
+        // let loop = (\s. s s) (\self \n -> case (equalsInteger n 0) [ self self (n - 1), fallback #01020304 ])
+        // `fallback` is called only in a conditional branch of `loop`, so its callEstimate
+        // is dampened (<= 2) and its single-use partial is NOT hoisted!
+        const fbDef = new IRFunc(
+            [ x ],
+            _ir_apps( IRNative.sliceByteString, IRConst.int( 1 ), IRConst.int( 2 ), new IRVar( x ) )
+        );
+        const loopDef = new IRApp(
+            new IRFunc( [ s ], new IRApp( new IRVar( s ), new IRVar( s ) ) ),
+            new IRFunc(
+                [ self ],
+                new IRFunc(
+                    [ n ],
+                    new IRCase(
+                        _ir_apps( IRNative.equalsInteger, new IRVar( n ), IRConst.int( 0 ) ),
+                        [
+                            _ir_apps( new IRVar( self ), new IRVar( self ), _ir_apps( IRNative.subtractInteger, new IRVar( n ), IRConst.int( 1 ) ) ),
+                            new IRApp( new IRVar( fallback ), IRConst.bytes( new Uint8Array([ 1, 2, 3, 4 ]) ) )
+                        ]
+                    )
+                )
+            )
+        );
+        const root = new IRApp(
+            new IRFunc(
+                [ fallback ],
+                new IRApp(
+                    new IRFunc( [ loop ], new IRFunc( [ arg ], new IRApp( new IRVar( loop ), new IRVar( arg ) ) ) ),
+                    loopDef
+                )
+            ),
+            fbDef
+        );
+
+        const origUplc = ToUplcCtx.root().convert( root.clone() );
+        const out = hoistLoopInvariantPartialBuiltinsAndReturnRoot( root );
+        const optUplc = ToUplcCtx.root().convert( out );
+
+        const r1 = Machine.eval( new Application( origUplc, UPLCConst.int( 0 ) ) );
+        const r2 = Machine.eval( new Application( optUplc, UPLCConst.int( 0 ) ) );
+        expect( r2.result ).toEqual( r1.result );
+        expect( r2.budgetSpent.cpu ).toEqual( r1.budgetSpent.cpu );
+    });
+
+    test("packs >= 3 single-occurrence 1-arg partials at callEstimate >= 4 into a single Case(Constr 0)", () => {
+        const f = Symbol("f");
+        const x = Symbol("x");
+        const arg = Symbol("arg");
+
+        // let f = \x -> (addInteger 10 x) + (multiplyInteger 3 x) + (subtractInteger 100 x)
+        // called 4 times: 3 packed 1-arg partials save 7 CEK steps each in one Case(Constr 0)!
+        const fDef = new IRFunc(
+            [ x ],
+            _ir_apps(
+                IRNative.addInteger,
+                _ir_apps( IRNative.addInteger, IRConst.int( 10 ), new IRVar( x ) ),
+                _ir_apps(
+                    IRNative.addInteger,
+                    _ir_apps( IRNative.multiplyInteger, IRConst.int( 3 ), new IRVar( x ) ),
+                    _ir_apps( IRNative.subtractInteger, IRConst.int( 100 ), new IRVar( x ) )
+                )
+            )
+        );
+        const c = ( k: number ) => new IRApp( new IRVar( f ), _ir_apps( IRNative.addInteger, new IRVar( arg ), IRConst.int( k ) ) );
+        const root = new IRApp(
+            new IRFunc(
+                [ f ],
+                new IRFunc(
+                    [ arg ],
+                    _ir_apps(
+                        IRNative.addInteger,
+                        _ir_apps( IRNative.addInteger, c( 0 ), c( 1 ) ),
+                        _ir_apps( IRNative.addInteger, c( 2 ), c( 3 ) )
+                    )
+                )
+            ),
+            fDef
+        );
+
+        const origUplc = ToUplcCtx.root().convert( root.clone() );
+        const out = hoistLoopInvariantPartialBuiltinsAndReturnRoot( root );
+        const optUplc = ToUplcCtx.root().convert( out );
+
+        const r1 = Machine.eval( new Application( origUplc, UPLCConst.int( 5 ) ) );
+        const r2 = Machine.eval( new Application( optUplc, UPLCConst.int( 5 ) ) );
+        expect( r2.result ).toEqual( r1.result );
         expect( r2.budgetSpent.cpu ).toBeLessThan( r1.budgetSpent.cpu );
     });
 

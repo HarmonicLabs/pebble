@@ -10,7 +10,7 @@ import { hasTracePoints } from "../_internal/builtinInfo";
 
 /**
  * Exact flat bit-length estimate for a UPLC integer or bytestring constant.
- * (4 bits `con` tag + 5 bits type-tag list + payload bits.)
+ * (4 bits `con` tag + 6 bits type-tag list `[0]`/`[1]` + payload bits.)
  */
 function constBitLength( c: IRConst ): number | undefined
 {
@@ -22,13 +22,13 @@ function constBitLength( c: IRConst ): number | undefined
         let tmp = zz;
         while( tmp > 0n ) { bits++; tmp >>= 1n; }
         const bytes = Math.max( 1, Math.ceil( bits / 7 ) );
-        return 9 + bytes * 8;
+        return 10 + bytes * 8;
     }
     if( val instanceof Uint8Array )
     {
         if( val.length < 2 ) return undefined;
         const nChunks = Math.max( 1, Math.ceil( val.length / 255 ) );
-        return 13 + ( val.length + nChunks + 1 ) * 8;
+        return 14 + ( val.length + nChunks + 1 ) * 8;
     }
     return undefined;
 }
@@ -98,7 +98,7 @@ function hoistInRegion( region: IRTerm, mode: "local_small" | "global_all" ): IR
             const bits = constBitLength( t );
             const key = constKey( t );
             if( bits === undefined || key === undefined ) continue;
-            if( mode === "local_small" && bits > 17 ) continue;
+            if( mode === "local_small" && bits > 18 ) continue;
             let entry = groups.get( key );
             if( !entry )
             {
@@ -115,20 +115,20 @@ function hoistInRegion( region: IRTerm, mode: "local_small" | "global_all" ): IR
     for( const { sample, bits, nodes } of groups.values() )
     {
         if( nodes.length < 2 ) continue;
-        // 1-byte ints (17 bits inline) only save 5 bits per 1-byte var and LOSE 3 bits at dbn >= 128!
-        // Globally, only hoist ultra-hot 1-byte ints (>= 16 uses) so we never bloat the spine
+        // 1-byte ints (18 bits inline) save 6 bits per 1-byte var and LOSE 2 bits at dbn >= 128!
+        // Globally, only hoist frequent 1-byte ints (>= 12 uses) so we never bloat the spine
         // and push other variables across the 127 -> 128 De Bruijn cliff.
-        if( bits <= 17 )
+        if( bits <= 18 )
         {
-            const minCount = mode === "local_small" ? 9 : 16;
+            const minCount = mode === "local_small" ? 9 : 12;
             if( nodes.length < minCount ) continue;
         }
-        const varBits = bits <= 17 ? VAR_BITS_1B : ( bits >= 25 ? 12 : 13 );
+        const varBits = bits <= 18 ? VAR_BITS_1B : ( bits >= 26 ? 12 : 13 );
         const saving = ( bits - varBits ) * nodes.length - ( bits + BIND_OVERHEAD_BITS );
         const minSaving =
-            bits <= 17
-                ? ( mode === "local_small" ? 12 : 48 )
-                : ( bits <= 25 ? 24 : MIN_SAVING_BITS );
+            bits <= 18
+                ? ( mode === "local_small" ? 12 : 42 )
+                : ( bits <= 26 ? 16 : MIN_SAVING_BITS );
         if( saving < minSaving ) continue;
         const sym = Symbol( typeof sample.value === "bigint" ? `c_${sample.value}` : "cbs" );
         toHoist.push({

@@ -47,6 +47,67 @@ export function etaReduceLambdasAndReturnRoot( term: IRTerm ): IRTerm
         changed = false;
         const knownArities = collectKnownPureArities( term );
         iterTree( term, ( node ) => {
+            // -1. Case-of-case commuting eta-reduction:
+            //     `case scrut of [ \p0 ... pk -> case (f p0 ... pk) of [ conts... ] ]`
+            //     ⟶ `case (case scrut of [ f ]) of [ conts... ]`
+            //     when `p0 ... pk` do not occur free in `f` or `conts` and `f` is eager-safe.
+            //     Eliminates intermediate tuple/struct destructuring lambdas in pipelines!
+            if(
+                node instanceof IRCase
+                && node.continuations.length === 1
+                && node.continuations[0] instanceof IRFunc
+                && !( irMeta( node ).tracePoints?.length )
+            ) {
+                const outerLam = node.continuations[0];
+                const params: symbol[] = [];
+                let inner: IRTerm = outerLam;
+                let traced = false;
+                while( inner instanceof IRFunc && inner.params.length > 0 )
+                {
+                    if( irMeta( inner ).tracePoints?.length ) { traced = true; break; }
+                    params.push( ...inner.params );
+                    inner = inner.body;
+                }
+                if(
+                    !traced
+                    && params.length > 0
+                    && inner instanceof IRCase
+                    && !( irMeta( inner ).tracePoints?.length )
+                    && inner.constrTerm instanceof IRApp
+                ) {
+                    // Match `(((f p0) p1) ... pk-1)`
+                    let cur: IRTerm = inner.constrTerm;
+                    let matched = true;
+                    for( let i = params.length - 1; i >= 0; i-- )
+                    {
+                        if(
+                            !( cur instanceof IRApp )
+                            || irMeta( cur ).tracePoints?.length
+                            || !( cur.arg instanceof IRVar )
+                            || cur.arg.name !== params[i]
+                            || irMeta( cur.arg ).tracePoints?.length
+                        ) {
+                            matched = false;
+                            break;
+                        }
+                        cur = cur.fn;
+                    }
+                    if(
+                        matched
+                        && isEagerSafeValue( cur, knownArities )
+                        && !params.some( p => referencesVar( cur, p ) )
+                        && !Array.from( inner.continuations ).some( c => params.some( p => referencesVar( c, p ) ) )
+                    ) {
+                        const newInnerCase = new IRCase( node.constrTerm, [ cur ] );
+                        const newOuterCase = new IRCase( newInnerCase, Array.from( inner.continuations ) );
+                        if( node.parent ) _modifyChildFromTo( node.parent, node, newOuterCase );
+                        else term = newOuterCase;
+                        changed = true;
+                        return true;
+                    }
+                }
+            }
+
             if( !( node instanceof IRFunc ) || node.params.length === 0 ) return undefined;
             if( node.parent === undefined ) return undefined; // keep the root shape
             const lastIdx = node.params.length - 1;
@@ -296,10 +357,62 @@ function collectKnownPureArities( root: IRTerm ): Map<symbol, number>
             {
                 known.set( sym, rem );
                 progress = true;
+                continue;
+            }
+            // A bound curried lambda `λp1. λp2. ... λpk. body` (k >= 2, possibly wrapped
+            // in an outer let/case-constr setup preamble that already ran when `sym` was bound)
+            // evaluates `sym a1 ... aj` (1 <= j < k) immediately to a closure with zero effects.
+            const lamAr = leadingCurriedLamArity( rhs );
+            if( lamAr >= 2 )
+            {
+                known.set( sym, lamAr );
+                progress = true;
             }
         }
     }
     return known;
+}
+
+/**
+ * Count consecutive leading lambda parameters of the value produced by `rhs`
+ * (unwrapping any enclosing let / `Case(Constr 0)` setup preamble, since `rhs`
+ * is already evaluated before the bound symbol can be referenced).
+ * Stops at the first non-`IRFunc` body so `λa -> (let x = work in λb -> ...)`
+ * reports arity 1, not 2.
+ */
+function leadingCurriedLamArity( rhs: IRTerm ): number
+{
+    let cur: IRTerm = rhs;
+    while( true )
+    {
+        if( cur instanceof IRHoisted ) { cur = cur.hoisted; continue; }
+        if( cur instanceof IRLetted ) { cur = cur.value; continue; }
+        if( cur instanceof IRApp && cur.fn instanceof IRFunc && cur.fn.params.length === 1 )
+        {
+            cur = cur.fn.body;
+            continue;
+        }
+        if(
+            cur instanceof IRCase
+            && cur.constrTerm instanceof IRConstr
+            && Number( cur.constrTerm.index ) === 0
+            && cur.continuations.length === 1
+            && cur.continuations[0] instanceof IRFunc
+            && cur.continuations[0].params.length === cur.constrTerm.fields.length
+        ) {
+            cur = cur.continuations[0].body;
+            continue;
+        }
+        break;
+    }
+    let arity = 0;
+    while( cur instanceof IRFunc && cur.params.length > 0 )
+    {
+        if( irMeta( cur ).tracePoints?.length ) break;
+        arity += cur.params.length;
+        cur = cur.body;
+    }
+    return arity;
 }
 
 function remainingPureArity( t: IRTerm, knownArities: ReadonlyMap<symbol, number> ): number

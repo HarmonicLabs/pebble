@@ -144,6 +144,33 @@ function isNonEntryCallableLambda(
     if( top.parent === undefined || entryLambdas.has( top ) ) return false;
     if( top.parent instanceof IRApp && top.parent.fn === top ) return false;
     if( top.parent instanceof IRCase && top.parent.constrTerm !== top ) return false;
+    // Also check if `top` is a `case` continuation wrapped inside a local let/case-constr preamble:
+    // `case scrut of [ (λv. \fields -> body) rhs ]` is still a one-shot continuation, not a hot closure.
+    {
+        let cur: IRTerm = top;
+        while( true )
+        {
+            const p: IRTerm | undefined = cur.parent;
+            if( !p ) break;
+            if( p instanceof IRCase && p.constrTerm !== cur ) return false;
+            if( p instanceof IRFunc && p.body === cur )
+            {
+                const gp: IRTerm | undefined = p.parent;
+                if( gp instanceof IRApp && gp.fn === p ) { cur = gp; continue; }
+                if(
+                    gp instanceof IRCase
+                    && gp.constrTerm instanceof IRConstr
+                    && Number( gp.constrTerm.index ) === 0
+                    && gp.continuations.length === 1
+                    && gp.continuations[0] === p
+                ) {
+                    cur = gp;
+                    continue;
+                }
+            }
+            break;
+        }
+    }
     // A lambda bound to a low-use variable (even with a local let/case preamble)
     // executes fewer than `minCallCount` times unless its call site is already hot.
     // For 3-arg `Case(Constr 0)` call packing (+10 flat bits = 18.75 lv ref vs

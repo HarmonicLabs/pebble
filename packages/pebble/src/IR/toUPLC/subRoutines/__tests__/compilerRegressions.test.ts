@@ -15,6 +15,7 @@ import { Machine } from "@harmoniclabs/plutus-machine";
 import { Application, UPLCConst } from "@harmoniclabs/uplc";
 import { handleLettedAndReturnRoot } from "../handleLetted";
 import { sanifyTree } from "../sanifyTree";
+import { etaReduceLambdasAndReturnRoot } from "../etaReduceLambdasAndReturnRoot";
 import { groupMultiArgCallsAndReturnRoot } from "../performUplcOptimizationsAndReturnRoot/performUplcOptimizationsAndReturnRoot";
 
 function hasCaseConstrBuiltin( root: IRTerm ): boolean
@@ -178,6 +179,167 @@ describe("Pebble compiler regressions (Bugs #6, #7, #11, and opt-in UPLC flags)"
         const out = handleLettedAndReturnRoot( root );
 
         expect( isClosedIRTerm( out ) ).toBe( true );
+    });
+
+    test("handleLetted does not wrap single-branch IRCase continuation lambda in a let-binding", () => {
+        const x = Symbol("x");
+        const a = Symbol("a");
+        const b = Symbol("b");
+        const k = Symbol("k");
+
+        // \x -> case (Constr 0 [x, x + 1]) of [ \a b -> let k = x + 10 in (a + k) + (b + k) ]
+        // `k` depends only on `x`, NOT `a`/`b`. `outermostFloatTargetBetween` must NOT wrap
+        // `\a b -> ...` directly into `(λk. \a b -> ...) (x + 10)` (destroying IRCase cont shape).
+        const mkLet = () => new IRLetted( k, _ir_apps( IRNative.addInteger, new IRVar( x ), IRConst.int( 10n ) ) );
+        const root = new IRFunc(
+            [ x ],
+            new IRCase(
+                new IRConstr( 0, [ new IRVar( x ), _ir_apps( IRNative.addInteger, new IRVar( x ), IRConst.int( 1n ) ) ] ),
+                [
+                    new IRFunc(
+                        [ a, b ],
+                        _ir_apps(
+                            IRNative.addInteger,
+                            _ir_apps( IRNative.addInteger, new IRVar( a ), mkLet() ),
+                            _ir_apps( IRNative.addInteger, new IRVar( b ), mkLet() )
+                        )
+                    )
+                ]
+            )
+        );
+
+        const out = handleLettedAndReturnRoot( root ) as IRFunc;
+        // The IRCase continuation must remain an `IRFunc` (not wrapped in an `IRApp`).
+        const findCase = ( t: IRTerm ): IRCase | undefined => {
+            if( t instanceof IRCase ) return t;
+            for( const c of t.children() ) { const r = findCase( c ); if( r ) return r; }
+            return undefined;
+        };
+        const irCase = findCase( out );
+        expect( irCase ).toBeDefined();
+        expect( irCase!.continuations[0] ).toBeInstanceOf( IRFunc );
+
+        const r2 = Machine.eval( new Application( ToUplcCtx.root().convert( out ), UPLCConst.int( 5n ) ) );
+        // a = 5, b = 6, k = 15 -> (5 + 15) + (6 + 15) = 41
+        expect( ( r2.result as any ).value ).toBe( 41n );
+    });
+
+    test("groupMultiArgCalls does not misclassify single-branch IRCase continuation with local let-preamble as hot", () => {
+        const x = Symbol("x");
+        const pre = Symbol("pre");
+        const a = Symbol("a");
+
+        // \x -> case (Constr 0 [x]) of [ (λpre. \a -> sliceByteString(1, 2, appendByteString(a, pre))) #aabbccdd ]
+        // The inner `\a` is a one-shot case continuation (not a reusable closure!), so a cold
+        // 3-arg `sliceByteString` inside it must NOT be packed into `Case(Constr 0)`.
+        const root = new IRFunc(
+            [ x ],
+            new IRCase(
+                new IRConstr( 0, [ new IRVar( x ) ] ),
+                [
+                    new IRApp(
+                        new IRFunc(
+                            [ pre ],
+                            new IRFunc(
+                                [ a ],
+                                _ir_apps(
+                                    IRNative.sliceByteString,
+                                    IRConst.int( 1n ),
+                                    IRConst.int( 2n ),
+                                    _ir_apps( IRNative.appendByteString, new IRVar( a ), new IRVar( pre ) )
+                                )
+                            )
+                        ),
+                        IRConst.bytes( new Uint8Array([ 0xaa, 0xbb, 0xcc, 0xdd ]) )
+                    )
+                ]
+            )
+        );
+        sanifyTree( root );
+        const opt = groupMultiArgCallsAndReturnRoot( root );
+        expect( hasCaseConstrBuiltin( opt ) ).toBe( false );
+    });
+
+    test("etaReduceLambdas performs under-saturated curried IRFunc and case-of-case commuting eta-reduction", () => {
+        const f = Symbol("f");
+        const p0 = Symbol("p0");
+        const p1 = Symbol("p1");
+        const x = Symbol("x");
+        const y = Symbol("y");
+        const r = Symbol("r");
+
+        // let f = \p0 -> \p1 -> Constr 0 [p0 + p1]
+        // in \x -> case (Constr 0 [x, 10]) of [ \a b -> case (f a b) of [ \r -> r + 1 ] ]
+        // Commuting case-of-case reduces `\a b -> case (f a b) of [cont]` to `case (case scrut [f]) [cont]`!
+        const a = Symbol("a");
+        const b = Symbol("b");
+        const fDef = new IRFunc(
+            [ p0 ],
+            new IRFunc(
+                [ p1 ],
+                new IRConstr( 0, [ _ir_apps( IRNative.addInteger, new IRVar( p0 ), new IRVar( p1 ) ) ] )
+            )
+        );
+        const root = new IRApp(
+            new IRFunc(
+                [ f ],
+                new IRFunc(
+                    [ x ],
+                    new IRCase(
+                        new IRConstr( 0, [ new IRVar( x ), IRConst.int( 10n ) ] ),
+                        [
+                            new IRFunc(
+                                [ a ],
+                                new IRFunc(
+                                    [ b ],
+                                    new IRCase(
+                                        _ir_apps( new IRVar( f ), new IRVar( a ), new IRVar( b ) ),
+                                        [ new IRFunc( [ r ], _ir_apps( IRNative.addInteger, new IRVar( r ), IRConst.int( 1n ) ) ) ]
+                                    )
+                                )
+                            )
+                        ]
+                    )
+                )
+            ),
+            fDef
+        );
+
+        const origUplc = ToUplcCtx.root().convert( root.clone() );
+        const out = etaReduceLambdasAndReturnRoot( root );
+        const optUplc = ToUplcCtx.root().convert( out );
+
+        const r1 = Machine.eval( new Application( origUplc, UPLCConst.int( 7n ) ) );
+        const r2 = Machine.eval( new Application( optUplc, UPLCConst.int( 7n ) ) );
+        expect( r2.result ).toEqual( r1.result );
+        expect( ( r2.result as any ).value ).toBe( 18n );
+        expect( r2.budgetSpent.cpu ).toBeLessThan( r1.budgetSpent.cpu );
+
+        // Also test under-saturated curried lambda eta-reduction: `\y -> f 3 y` -> `f 3`
+        const f2 = Symbol("f2");
+        const u0 = Symbol("u0");
+        const u1 = Symbol("u1");
+        const root2 = new IRApp(
+            new IRFunc(
+                [ f2 ],
+                new IRFunc(
+                    [ x ],
+                    new IRApp(
+                        new IRFunc( [ y ], _ir_apps( new IRVar( f2 ), IRConst.int( 3n ), new IRVar( y ) ) ),
+                        new IRVar( x )
+                    )
+                )
+            ),
+            new IRFunc( [ u0 ], new IRFunc( [ u1 ], _ir_apps( IRNative.addInteger, new IRVar( u0 ), new IRVar( u1 ) ) ) )
+        );
+        const orig2 = ToUplcCtx.root().convert( root2.clone() );
+        const out2 = etaReduceLambdasAndReturnRoot( root2 );
+        const opt2 = ToUplcCtx.root().convert( out2 );
+        const e1 = Machine.eval( new Application( orig2, UPLCConst.int( 9n ) ) );
+        const e2 = Machine.eval( new Application( opt2, UPLCConst.int( 9n ) ) );
+        expect( e2.result ).toEqual( e1.result );
+        expect( ( e2.result as any ).value ).toBe( 12n );
+        expect( e2.budgetSpent.cpu ).toBeLessThan( e1.budgetSpent.cpu );
     });
 
 });

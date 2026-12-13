@@ -20,7 +20,9 @@ import { fromUtf8, toHex } from "@harmoniclabs/uint8array-utils";
 // 6 minted amounts, 5 numbers of inputs, the datums of the state); re-recorded
 // on opt/uplc-50x-passes after generalized V3 passes shrank all three scripts
 // (206, 163, 174 bytes from 210, 166, 180) with 0 mismatches across 1,080
-// ScriptContext evaluations against 0.6.4.
+// ScriptContext evaluations against 0.6.4; re-recorded again after single-branch
+// IRCase continuation handling + case-of-case eta-reduction + exact constant
+// bit-length passes shrank them further to 201, 155, 169 bytes (0 mismatches).
 
 async function compileHex( src: string ): Promise<string> {
     const ioApi = createMemoryCompilerIoApi({

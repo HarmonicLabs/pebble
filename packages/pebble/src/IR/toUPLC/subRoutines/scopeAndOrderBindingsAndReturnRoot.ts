@@ -38,8 +38,9 @@ interface OccInfo {
  */
 export function scopeAndOrderBindingsAndReturnRoot( root: IRTerm ): IRTerm
 {
-    const varRefCounts = countAllVarRefs( root );
-    let out = optimizeNode( root, new Set<symbol>(), false, varRefCounts, true );
+    sanifyTree( root );
+    const { varRefCounts, saturatedOnceSyms } = collectVarUseStats( root );
+    let out = optimizeNode( root, new Set<symbol>(), false, varRefCounts, saturatedOnceSyms, true, new Map<symbol, number>(), [], undefined );
     sanifyTree( out );
     out = shortenLongDeBruijnRefs( out );
     sanifyTree( out );
@@ -51,29 +52,66 @@ function optimizeNode(
     runtimeParams: ReadonlySet<symbol>,
     inRepeatedScope: boolean,
     varRefCounts: ReadonlyMap<symbol, number>,
-    isRootSpine: boolean
+    saturatedOnceSyms: ReadonlySet<symbol>,
+    isRootSpine: boolean,
+    knownTotalFns: ReadonlyMap<symbol, number>,
+    outerScope: readonly symbol[],
+    tailClosureRepeated?: boolean,
+    tailClosureSaturatedOnce?: boolean
 ): IRTerm
 {
     const { bindings, body } = extractBindingSpine( node );
     if( bindings.length >= 2 )
     {
-        const optSpine = optimizeBindingSpine( bindings, body, runtimeParams, inRepeatedScope, varRefCounts, isRootSpine );
-        return optimizeChildrenOfSpineResult( optSpine, runtimeParams, inRepeatedScope, varRefCounts, isRootSpine );
+        const optSpine = optimizeBindingSpine( bindings, body, runtimeParams, inRepeatedScope, varRefCounts, isRootSpine, knownTotalFns, outerScope, tailClosureSaturatedOnce === true );
+        return optimizeChildrenOfSpineResult( optSpine, runtimeParams, inRepeatedScope, varRefCounts, saturatedOnceSyms, isRootSpine, knownTotalFns, outerScope, tailClosureRepeated );
     }
 
-    return optimizeChildrenOfSingleNode( node, runtimeParams, inRepeatedScope, varRefCounts, isRootSpine );
+    return optimizeChildrenOfSingleNode( node, runtimeParams, inRepeatedScope, varRefCounts, saturatedOnceSyms, isRootSpine, knownTotalFns, outerScope, tailClosureRepeated );
 }
 
 function bindingIsRepeated(
     sym: symbol,
     rhs: IRTerm,
     inRepeatedScope: boolean,
-    varRefCounts: ReadonlyMap<symbol, number>
+    varRefCounts: ReadonlyMap<symbol, number>,
+    tailClosureRepeated?: boolean
 ): boolean
 {
     if( inRepeatedScope ) return true;
     if( rhs instanceof IRRecursive ) return true;
-    return ( varRefCounts.get( sym ) ?? 0 ) > 1;
+    if( ( varRefCounts.get( sym ) ?? 0 ) > 1 ) return true;
+    // Inside the once-evaluated setup spine of a repeatedly-called closure (e.g. `k16Perm`),
+    // a local helper closure like `k16Round` may only be referenced once (by `mkRound`),
+    // yet the function it returns executes on every call to the enclosing closure!
+    if( tailClosureRepeated === true && producesClosure( rhs ) ) return true;
+    return false;
+}
+
+function producesClosure( t: IRTerm ): boolean
+{
+    let cur: IRTerm = t;
+    while( true )
+    {
+        if( cur instanceof IRFunc || cur instanceof IRRecursive ) return true;
+        if( cur instanceof IRApp && cur.fn instanceof IRFunc && cur.fn.params.length === 1 )
+        {
+            cur = cur.fn.body;
+            continue;
+        }
+        if(
+            cur instanceof IRCase
+            && cur.continuations.length === 1
+            && cur.continuations[0] instanceof IRFunc
+            && cur.constrTerm instanceof IRConstr
+            && Number( cur.constrTerm.index ) === 0
+            && cur.continuations[0].params.length === cur.constrTerm.fields.length
+        ) {
+            cur = cur.continuations[0].body;
+            continue;
+        }
+        return false;
+    }
 }
 
 function optimizeChildrenOfSpineResult(
@@ -81,17 +119,28 @@ function optimizeChildrenOfSpineResult(
     runtimeParams: ReadonlySet<symbol>,
     inRepeatedScope: boolean,
     varRefCounts: ReadonlyMap<symbol, number>,
-    isRootSpine: boolean
+    saturatedOnceSyms: ReadonlySet<symbol>,
+    isRootSpine: boolean,
+    knownTotalFns: ReadonlyMap<symbol, number>,
+    outerScope: readonly symbol[],
+    tailClosureRepeated?: boolean
 ): IRTerm
 {
+    const localTotalFns = new Map<symbol, number>( knownTotalFns );
+    const curScope = outerScope.slice();
     let cur: IRTerm = node;
     while( true )
     {
         if( cur instanceof IRApp && cur.fn instanceof IRFunc && cur.fn.params.length === 1 )
         {
-            const childRep = bindingIsRepeated( cur.fn.params[0], cur.arg, inRepeatedScope, varRefCounts );
-            const newArg = optimizeSubtreeBodies( cur.arg, runtimeParams, childRep, varRefCounts );
+            const sym = cur.fn.params[0];
+            const childRep = bindingIsRepeated( sym, cur.arg, inRepeatedScope, varRefCounts, tailClosureRepeated );
+            const childSatOnce = !childRep && saturatedOnceSyms.has( sym );
+            const newArg = optimizeSubtreeBodies( cur.arg, runtimeParams, inRepeatedScope, childRep, varRefCounts, saturatedOnceSyms, localTotalFns, curScope, childSatOnce );
             if( newArg !== cur.arg ) _modifyChildFromTo( cur, cur.arg, newArg );
+            const ar = inferTotalFnArity( cur.arg, localTotalFns );
+            if( typeof ar === "number" && ar > 0 ) localTotalFns.set( sym, ar );
+            curScope.push( sym );
             cur = cur.fn.body;
             continue;
         }
@@ -107,10 +156,17 @@ function optimizeChildrenOfSpineResult(
             const params = cur.continuations[0].params;
             for( let i = 0; i < fields.length; i++ )
             {
-                const childRep = bindingIsRepeated( params[i], fields[i], inRepeatedScope, varRefCounts );
-                const newF = optimizeSubtreeBodies( fields[i], runtimeParams, childRep, varRefCounts );
+                const childRep = bindingIsRepeated( params[i], fields[i], inRepeatedScope, varRefCounts, tailClosureRepeated );
+                const childSatOnce = !childRep && saturatedOnceSyms.has( params[i] );
+                const newF = optimizeSubtreeBodies( fields[i], runtimeParams, inRepeatedScope, childRep, varRefCounts, saturatedOnceSyms, localTotalFns, curScope, childSatOnce );
                 if( newF !== fields[i] ) _modifyChildFromTo( cur.constrTerm, fields[i], newF );
             }
+            for( let i = 0; i < fields.length; i++ )
+            {
+                const ar = inferTotalFnArity( fields[i], localTotalFns );
+                if( typeof ar === "number" && ar > 0 ) localTotalFns.set( params[i], ar );
+            }
+            for( const p of params ) curScope.push( p );
             cur = cur.continuations[0].body;
             continue;
         }
@@ -120,8 +176,20 @@ function optimizeChildrenOfSpineResult(
     // Tail of a top-level spine (e.g. validator entrypoint `\pk \msg \sig -> body`)
     // inherits `inRepeatedScope` (still once-evaluated if top-level!), while once we
     // enter past the entry lambdas into a body spine (`runtimeParams.size > 0`), it is
-    // no longer the root entry spine.
-    const newBody = optimizeChildrenOfSingleNode( cur, runtimeParams, inRepeatedScope, varRefCounts, isRootSpine && runtimeParams.size === 0 );
+    // no longer the root entry spine. If this spine is the setup preamble of a bound
+    // closure (`tailClosureRepeated !== undefined`), its final returned `IRFunc` enters
+    // with `tailClosureRepeated`.
+    const newBody = optimizeChildrenOfSingleNode(
+        cur,
+        runtimeParams,
+        inRepeatedScope,
+        varRefCounts,
+        saturatedOnceSyms,
+        isRootSpine && runtimeParams.size === 0,
+        localTotalFns,
+        curScope,
+        tailClosureRepeated
+    );
     if( newBody !== cur )
     {
         if( cur.parent ) _modifyChildFromTo( cur.parent, cur, newBody );
@@ -133,19 +201,43 @@ function optimizeChildrenOfSpineResult(
 function optimizeSubtreeBodies(
     node: IRTerm,
     runtimeParams: ReadonlySet<symbol>,
+    parentRepeated: boolean,
     childRepeated: boolean,
-    varRefCounts: ReadonlyMap<symbol, number>
+    varRefCounts: ReadonlyMap<symbol, number>,
+    saturatedOnceSyms: ReadonlySet<symbol>,
+    knownTotalFns: ReadonlyMap<symbol, number>,
+    outerScope: readonly symbol[],
+    childSatOnce: boolean = false
 ): IRTerm
 {
     if( node instanceof IRFunc )
     {
         const nextParams = new Set<symbol>( runtimeParams );
-        for( const p of node.params ) nextParams.add( p );
-        const newBody = optimizeNode( node.body, nextParams, childRepeated, varRefCounts, false );
+        const nextScope = outerScope.slice();
+        for( const p of node.params ) { nextParams.add( p ); nextScope.push( p ); }
+        const newBody = optimizeNode( node.body, nextParams, childRepeated, varRefCounts, saturatedOnceSyms, false, knownTotalFns, nextScope );
         if( newBody !== node.body ) _modifyChildFromTo( node, node.body, newBody );
         return node;
     }
-    return optimizeChildrenOfSingleNode( node, runtimeParams, childRepeated, varRefCounts, false );
+    // If dominator scoping sank outer bindings onto a value that already has an inner
+    // binding spine (e.g. `let outerConst = ...; let innerHelper = ...; \args -> body`),
+    // run `optimizeNode` on the combined setup spine using `parentRepeated` (since the
+    // setup bindings run once per creation of this value, NOT on every call to the returned
+    // closure!), passing `childRepeated` through to the returned `IRFunc`.
+    if(
+        ( node instanceof IRApp && node.fn instanceof IRFunc && node.fn.params.length === 1 )
+        || (
+            node instanceof IRCase
+            && node.continuations.length === 1
+            && node.continuations[0] instanceof IRFunc
+            && node.constrTerm instanceof IRConstr
+            && Number( node.constrTerm.index ) === 0
+            && node.continuations[0].params.length === node.constrTerm.fields.length
+        )
+    ) {
+        return optimizeNode( node, runtimeParams, parentRepeated, varRefCounts, saturatedOnceSyms, false, knownTotalFns, outerScope, childRepeated, childSatOnce );
+    }
+    return optimizeChildrenOfSingleNode( node, runtimeParams, parentRepeated, varRefCounts, saturatedOnceSyms, false, knownTotalFns, outerScope, childRepeated );
 }
 
 function optimizeChildrenOfSingleNode(
@@ -153,44 +245,65 @@ function optimizeChildrenOfSingleNode(
     runtimeParams: ReadonlySet<symbol>,
     inRepeatedScope: boolean,
     varRefCounts: ReadonlyMap<symbol, number>,
-    isRootSpine: boolean
+    saturatedOnceSyms: ReadonlySet<symbol>,
+    isRootSpine: boolean,
+    knownTotalFns: ReadonlyMap<symbol, number>,
+    outerScope: readonly symbol[],
+    tailClosureRepeated?: boolean
 ): IRTerm
 {
     if( node instanceof IRFunc )
     {
         const nextParams = new Set<symbol>( runtimeParams );
-        for( const p of node.params ) nextParams.add( p );
+        const nextScope = outerScope.slice();
+        for( const p of node.params ) { nextParams.add( p ); nextScope.push( p ); }
         // Only consecutive leading entry lambdas (`\pk -> \msg -> \sig -> body`) stay on
         // the root entry chain; once we hit the body inside the entry lambdas, any nested
         // lambda is a local closure (`isRootSpine = false`).
         const bodyIsEntryChain = isRootSpine && node.body instanceof IRFunc;
-        const newBody = optimizeNode( node.body, nextParams, inRepeatedScope, varRefCounts, bodyIsEntryChain );
+        const bodyRepeated = tailClosureRepeated !== undefined ? tailClosureRepeated : inRepeatedScope;
+        const newBody = optimizeNode( node.body, nextParams, bodyRepeated, varRefCounts, saturatedOnceSyms, bodyIsEntryChain, knownTotalFns, nextScope );
         if( newBody !== node.body ) _modifyChildFromTo( node, node.body, newBody );
         return node;
     }
     if( node instanceof IRCase )
     {
-        const newScrut = optimizeNode( node.constrTerm, runtimeParams, inRepeatedScope, varRefCounts, false );
+        const newScrut = optimizeNode( node.constrTerm, runtimeParams, inRepeatedScope, varRefCounts, saturatedOnceSyms, false, knownTotalFns, outerScope );
         if( newScrut !== node.constrTerm ) _modifyChildFromTo( node, node.constrTerm, newScrut );
         for( let i = 0; i < node.continuations.length; i++ )
         {
             const cont = node.continuations[i];
-            const newCont = optimizeNode( cont, runtimeParams, inRepeatedScope, varRefCounts, false );
+            const newCont = optimizeNode( cont, runtimeParams, inRepeatedScope, varRefCounts, saturatedOnceSyms, false, knownTotalFns, outerScope );
             if( newCont !== cont ) _modifyChildFromTo( node, cont, newCont );
         }
         return node;
     }
     if( node instanceof IRApp )
     {
-        const newFn = optimizeNode( node.fn, runtimeParams, inRepeatedScope, varRefCounts, false );
+        if( node.fn instanceof IRFunc && node.fn.params.length === 1 )
+        {
+            const sym = node.fn.params[0];
+            const childRep = bindingIsRepeated( sym, node.arg, inRepeatedScope, varRefCounts, tailClosureRepeated );
+            const childSatOnce = !childRep && saturatedOnceSyms.has( sym );
+            const newArg = optimizeSubtreeBodies( node.arg, runtimeParams, inRepeatedScope, childRep, varRefCounts, saturatedOnceSyms, knownTotalFns, outerScope, childSatOnce );
+            if( newArg !== node.arg ) _modifyChildFromTo( node, node.arg, newArg );
+            const nextTotalFns = new Map<symbol, number>( knownTotalFns );
+            const ar = inferTotalFnArity( node.arg, nextTotalFns );
+            if( typeof ar === "number" && ar > 0 ) nextTotalFns.set( sym, ar );
+            const nextScope = outerScope.concat([ sym ]);
+            const newBody = optimizeNode( node.fn.body, runtimeParams, inRepeatedScope, varRefCounts, saturatedOnceSyms, isRootSpine && runtimeParams.size === 0, nextTotalFns, nextScope, tailClosureRepeated );
+            if( newBody !== node.fn.body ) _modifyChildFromTo( node.fn, node.fn.body, newBody );
+            return node;
+        }
+        const newFn = optimizeNode( node.fn, runtimeParams, inRepeatedScope, varRefCounts, saturatedOnceSyms, false, knownTotalFns, outerScope );
         if( newFn !== node.fn ) _modifyChildFromTo( node, node.fn, newFn );
-        const newArg = optimizeNode( node.arg, runtimeParams, inRepeatedScope, varRefCounts, false );
+        const newArg = optimizeNode( node.arg, runtimeParams, inRepeatedScope, varRefCounts, saturatedOnceSyms, false, knownTotalFns, outerScope );
         if( newArg !== node.arg ) _modifyChildFromTo( node, node.arg, newArg );
         return node;
     }
     if( node instanceof IRDelayed )
     {
-        const newD = optimizeNode( node.delayed, runtimeParams, inRepeatedScope, varRefCounts, false );
+        const newD = optimizeNode( node.delayed, runtimeParams, inRepeatedScope, varRefCounts, saturatedOnceSyms, false, knownTotalFns, outerScope );
         if( newD !== node.delayed ) _modifyChildFromTo( node, node.delayed, newD );
         return node;
     }
@@ -199,7 +312,7 @@ function optimizeChildrenOfSingleNode(
         for( let i = 0; i < node.fields.length; i++ )
         {
             const f = node.fields[i];
-            const newF = optimizeNode( f, runtimeParams, inRepeatedScope, varRefCounts, false );
+            const newF = optimizeNode( f, runtimeParams, inRepeatedScope, varRefCounts, saturatedOnceSyms, false, knownTotalFns, outerScope );
             if( newF !== f ) _modifyChildFromTo( node, f, newF );
         }
         return node;
@@ -213,7 +326,10 @@ function optimizeBindingSpine(
     runtimeParams: ReadonlySet<symbol>,
     inRepeatedScope: boolean,
     varRefCounts: ReadonlyMap<symbol, number>,
-    isRootSpine: boolean
+    isRootSpine: boolean,
+    knownTotalFns: ReadonlyMap<symbol, number>,
+    outerScope: readonly symbol[],
+    tailClosureSaturatedOnce: boolean = false
 ): IRTerm
 {
     // Once-evaluated spines: `Case(Constr 0)` costs (19 - 3k) flat bits vs nested `App(Lam)`:
@@ -223,6 +339,7 @@ function optimizeBindingSpine(
     const minPackSize = inRepeatedScope ? 3 : 4;
 
     const runtimeDependent = new Set<symbol>( runtimeParams );
+    const spineTotalFns = new Map<symbol, number>( knownTotalFns );
     const isSafe: boolean[] = new Array( bindings.length );
     for( let i = 0; i < bindings.length; i++ )
     {
@@ -239,8 +356,10 @@ function optimizeBindingSpine(
         }
         else
         {
-            isSafe[i] = isStrictlyTotalExpr( b.val );
+            isSafe[i] = isStrictlyTotalExpr( b.val, spineTotalFns );
         }
+        const ar = inferTotalFnArity( b.val, spineTotalFns );
+        if( typeof ar === "number" && ar > 0 ) spineTotalFns.set( b.sym, ar );
     }
 
     // Step 1: Run pure structural CSE + dominator-tree scoping + near-users ordering on each contiguous safe segment
@@ -272,20 +391,23 @@ function optimizeBindingSpine(
 
         if( seg.length >= 2 && !hasDup )
         {
-            const cse = deduplicateSafeSpineSegment( seg, tail );
+            const cse = deduplicateSafeSpineSegment( seg, tail, spineTotalFns );
             seg = cse.seg;
             tail = cse.tail;
             const allowEntryTail = isRootSpine && runtimeParams.size === 0;
             if( !inRepeatedScope && seg.length >= 2 )
             {
-                const inl = inlineSmallColdBindingsInSegment( seg, tail, allowEntryTail );
+                const inl = inlineSmallColdBindingsInSegment( seg, tail, allowEntryTail || tailClosureSaturatedOnce );
                 seg = inl.seg;
                 tail = inl.tail;
             }
             const postNames = new Set<symbol>( seg.map( b => b.sym ) );
             if( seg.length >= 2 )
             {
-                tail = wrapWithDominatorScoping( seg, tail, postNames, minPackSize, allowEntryTail );
+                const segOuterScope = start > 0
+                    ? outerScope.concat( bindings.slice( 0, start ).map( b => b.sym ) )
+                    : outerScope;
+                tail = wrapWithDominatorScoping( seg, tail, postNames, minPackSize, allowEntryTail, inRepeatedScope, spineTotalFns, segOuterScope );
             }
             else if( seg.length === 1 )
             {
@@ -325,7 +447,8 @@ function optimizeBindingSpine(
  */
 function deduplicateSafeSpineSegment(
     seg: readonly Binding[],
-    tail: IRTerm
+    tail: IRTerm,
+    knownTotalFns: ReadonlyMap<symbol, number>
 ): { seg: Binding[]; tail: IRTerm }
 {
     const symIds = new Map<symbol, number>();
@@ -375,6 +498,7 @@ function deduplicateSafeSpineSegment(
         return undefined;
     };
 
+    const localTotalFns = new Map<symbol, number>( knownTotalFns );
     const keyToSym = new Map<string, symbol>();
     const subst = new Map<symbol, IRTerm>();
     const outSeg: Binding[] = [];
@@ -386,25 +510,29 @@ function deduplicateSafeSpineSegment(
         {
             val = substituteMap( val, subst );
         }
-        if( isStrictlyTotalExpr( val ) && hasNoErrorOrTrace( val ) && !subtreeHasTracePoints( val ) )
+        if( val instanceof IRVar && !hasTracePoints( val ) )
         {
-            // Skip trivial single-var aliases or bare constants (already handled / cheap)
-            const isNonTrivial = !( val instanceof IRVar );
-            if( isNonTrivial )
+            // Trivial variable alias (`let x = y`) left by beta-reduction or sinking:
+            // eliminate it directly (checkpoint aliasing runs *after* spine optimization).
+            subst.set( b.sym, new IRVar( val.name ) );
+            continue;
+        }
+        if( isStrictlyTotalExpr( val, localTotalFns ) && hasNoErrorOrTrace( val ) && !subtreeHasTracePoints( val ) )
+        {
+            const k = keyOf( val, new Map(), 0 );
+            if( k !== undefined )
             {
-                const k = keyOf( val, new Map(), 0 );
-                if( k !== undefined )
+                const existing = keyToSym.get( k );
+                if( existing !== undefined )
                 {
-                    const existing = keyToSym.get( k );
-                    if( existing !== undefined )
-                    {
-                        subst.set( b.sym, new IRVar( existing ) );
-                        continue;
-                    }
-                    keyToSym.set( k, b.sym );
+                    subst.set( b.sym, new IRVar( existing ) );
+                    continue;
                 }
+                keyToSym.set( k, b.sym );
             }
         }
+        const ar = inferTotalFnArity( val, localTotalFns );
+        if( typeof ar === "number" && ar > 0 ) localTotalFns.set( b.sym, ar );
         outSeg.push({ sym: b.sym, val });
     }
 
@@ -434,7 +562,7 @@ function deduplicateSafeSpineSegment(
 function estimateSmallZeroWorkRhsBits(
     t: IRTerm,
     builtinRemainingArity: ReadonlyMap<symbol, number>
-): { bits: number; isZeroCostAtom: boolean } | undefined
+): { bits: number; isZeroCostAtom: boolean; nArgs: number } | undefined
 {
     if( hasTracePoints( t ) ) return undefined;
     if( t instanceof IRConst )
@@ -447,26 +575,26 @@ function estimateSmallZeroWorkRhsBits(
             let q = zz >> 7n;
             while( q > 0n ) { valBytes++; q >>= 7n; }
             if( abs > 1n << 40n ) return undefined;
-            return { bits: 10 + valBytes * 8, isZeroCostAtom: true };
+            return { bits: 10 + valBytes * 8, isZeroCostAtom: true, nArgs: 0 };
         }
         if( t.value instanceof Uint8Array )
         {
             if( t.value.length > 4 ) return undefined;
-            return { bits: 10 + ( t.value.length + 2 ) * 8, isZeroCostAtom: true };
+            return { bits: 10 + ( t.value.length + 2 ) * 8, isZeroCostAtom: true, nArgs: 0 };
         }
         if( typeof t.value === "boolean" )
         {
-            return { bits: 11, isZeroCostAtom: true };
+            return { bits: 11, isZeroCostAtom: true, nArgs: 0 };
         }
         return undefined;
     }
     if( t instanceof IRNative && !isForcedNativeTag( t.tag ) )
     {
-        return { bits: 11, isZeroCostAtom: true };
+        return { bits: 11, isZeroCostAtom: true, nArgs: 0 };
     }
     if( t instanceof IRVar )
     {
-        return { bits: 12, isZeroCostAtom: true };
+        return { bits: 12, isZeroCostAtom: true, nArgs: 0 };
     }
     if( t instanceof IRApp )
     {
@@ -504,7 +632,7 @@ function estimateSmallZeroWorkRhsBits(
             bits += ai.bits;
         }
         if( bits > 40 ) return undefined;
-        return { bits, isZeroCostAtom: false };
+        return { bits, isZeroCostAtom: false, nArgs: args.length };
     }
     return undefined;
 }
@@ -610,7 +738,7 @@ function countColdAndHotRefs(
         {
             if( onEntryTail )
             {
-                st.push({ node: x.body, hot, onEntryTail: true, enteredLam: true, outerOnce: false });
+                st.push({ node: x.body, hot, onEntryTail: x.body instanceof IRFunc, enteredLam: true, outerOnce: false });
             }
             else if( outerOnce )
             {
@@ -1039,6 +1167,26 @@ function isStrictlyTotalExpr( t: IRTerm, knownTotalFns?: ReadonlyMap<symbol, num
             {
                 if( args.length < arity ) return true;
                 if( args.length === arity && TOTAL_BUILTINS.has( cur.tag ) ) return true;
+                // `replicateByte n b` is total whenever `n >= 0` and `0 <= b <= 255` are literal ints.
+                if(
+                    cur.tag === IRNativeTag.replicateByte
+                    && args.length === 2
+                    && args[1] instanceof IRConst && typeof args[1].value === "bigint" && args[1].value >= 0n
+                    && args[0] instanceof IRConst && typeof args[0].value === "bigint" && args[0].value >= 0n && args[0].value <= 255n
+                ) return true;
+                // Integer division/quotient/remainder/mod by a non-zero literal integer is strictly total.
+                if(
+                    (
+                        cur.tag === IRNativeTag.quotientInteger
+                        || cur.tag === IRNativeTag.remainderInteger
+                        || cur.tag === IRNativeTag.divideInteger
+                        || cur.tag === IRNativeTag.modInteger
+                    )
+                    && args.length === 2
+                    && args[0] instanceof IRConst
+                    && typeof args[0].value === "bigint"
+                    && args[0].value !== 0n
+                ) return true;
             }
         }
         if( cur instanceof IRVar && knownTotalFns )
@@ -1113,7 +1261,10 @@ function wrapWithDominatorScoping(
     rootBody: IRTerm,
     nameSet: ReadonlySet<symbol>,
     minPackSize: number = 3,
-    allowEntryTail: boolean = false
+    allowEntryTail: boolean = false,
+    inRepeatedScope: boolean = false,
+    outerTotalFns?: ReadonlyMap<symbol, number>,
+    outerScope: readonly symbol[] = []
 ): IRTerm
 {
     const terms = new Map<symbol, IRTerm>();
@@ -1271,7 +1422,7 @@ function wrapWithDominatorScoping(
         }
     }
 
-    const knownTotalFns = new Map<symbol, number>();
+    const knownTotalFns = new Map<symbol, number>( outerTotalFns );
     for( const d of defs )
     {
         const ar = inferTotalFnArity( d.val, knownTotalFns );
@@ -1287,8 +1438,15 @@ function wrapWithDominatorScoping(
             val instanceof IRConst
             || ( val instanceof IRNative && !isForcedNativeTag( val.tag ) )
             || ( val instanceof IRVar && ( kids.get( d )?.length ?? 0 ) === 0 );
+        const wouldDeepenEarlyRefs =
+            allowEntryTail
+            && defs.length >= 120
+            && idom.get( d ) === ROOT_ID
+            && !isZeroCostAtom
+            && getUses( d ).length >= 2;
         const canSinkIntoBranch =
             info.atMostOnce
+            && !wouldDeepenEarlyRefs
             && isStrictlyTotalExpr( val, knownTotalFns )
             && !( val instanceof IRFunc && !isSmallExpr( val ) );
         if(
@@ -1388,12 +1546,24 @@ function wrapWithDominatorScoping(
         const weight = new Map<symbol, number>();
         for( const c of ch ) weight.set( c, ownOcc.get( c )?.count ?? 0 );
 
+        // Compute maximum internal binder nesting depth of each child subtree.
+        // In `back` (which gets reversed into `ordered`), items picked FIRST sit DEEPEST
+        // (highest outer de Bruijn depth, closest to `body`), while items picked LAST sit
+        // SHALLOWEST (earliest on the spine). Penalizing deep closures in `back` schedules
+        // deep self-contained functions as early as their dependencies allow, avoiding
+        // cascading `dbn >= 128` penalties inside them without hurting shallow hot constants.
+        const intDepth = new Map<symbol, number>();
+        for( const c of ch )
+        {
+            intDepth.set( c, computeMaxBinderDepth( terms.get( c )! ) );
+        }
+
         const left = new Set<symbol>( ch );
         const back: symbol[] = [];
         while( left.size > 0 )
         {
             let bestPick: symbol | undefined;
-            let bestW = -1;
+            let bestW = Number.NEGATIVE_INFINITY;
             let bestOrder = -1;
             for( const c of left )
             {
@@ -1403,7 +1573,8 @@ function wrapWithDominatorScoping(
                     if( left.has( u ) ) { blocked = true; break; }
                 }
                 if( blocked ) continue;
-                const w = weight.get( c )!;
+                const d = intDepth.get( c )!;
+                const w = weight.get( c )! - ( d >= 24 ? d : 0 );
                 const ord = postIdx.get( c )!;
                 if( bestPick === undefined || w > bestW || ( w === bestW && ord > bestOrder ) )
                 {
@@ -1426,13 +1597,244 @@ function wrapWithDominatorScoping(
         const builtVals = new Map<symbol, IRTerm>();
         for( const c of ordered ) builtVals.set( c, buildNode( c ) );
 
-        if( ordered.length >= 24 )
+        // On a once-evaluated spine (`!inRepeatedScope`):
+        // 1. If this is the root entry spine (`allowEntryTail && node === ROOT_ID`) ending in
+        //    an entry lambda chain `\p1 ... \pk -> entryBody`, sink shallow strictly-total
+        //    bindings that are ONLY needed inside `entryBody` past the entry lambdas so the
+        //    top-level spine stays lean (reducing `dbn >= 128` across all top-level functions)
+        //    and `optimizeNode(entryBody)` can scope each one to its exact dominator inside `entryBody`.
+        // 2. If `t` is a multi-branch guard `IRCase(scrut, conts)` (e.g. `if (check) return false; else { ... }`),
+        //    sink shallow strictly-total bindings that are ONLY referenced in a single non-lambda
+        //    branch `conts[bi]` (and not in `scrut` or other branches) into that branch so they
+        //    don't inflate outer de Bruijn depths or execute on early-exit paths.
+        if( !inRepeatedScope && ordered.length > 0 && !allowEntryTail )
         {
-            ordered = optimizeNearUsersOrder( ordered, builtVals, t, sibNeeds, sibUsers, minPackSize );
+            const localFns = new Map<symbol, number>( knownTotalFns );
+            for( const c of ordered )
+            {
+                const ar = inferTotalFnArity( builtVals.get( c )!, localFns );
+                if( typeof ar === "number" && ar > 0 ) localFns.set( c, ar );
+            }
+
+            {
+                // Cascade shallow strictly-total bindings past consecutive independent
+                // impure lets (`IRApp(IRFunc)` / `Case(Constr 0)`) and multi-branch
+                // guard `IRCase`s into the unique branch that actually uses them!
+                const sinkCascade = ( list: symbol[], target: IRTerm ): { kept: symbol[]; sunkSet: Set<symbol> } => {
+                    if( list.length === 0 || hasTracePoints( target ) ) return { kept: list, sunkSet: new Set() };
+                    const listSet = new Set<symbol>( list );
+
+                    // Case A: independent impure single-let `(\x -> body) rhs`
+                    if( target instanceof IRApp && target.fn instanceof IRFunc && target.fn.params.length === 1 && !hasTracePoints( target.fn ) )
+                    {
+                        const argSyms = collectFreeVarSet( target.arg );
+                        const xSym = target.fn.params[0];
+                        const shadowSet = new Set<symbol>([ xSym ]);
+                        const sunkSet = new Set<symbol>();
+                        for( let idx = list.length - 1; idx >= 0; idx-- )
+                        {
+                            const c = list[idx];
+                            if( c === xSym || argSyms.has( c ) ) continue;
+                            const val = builtVals.get( c )!;
+                            if( !isStrictlyTotalExpr( val, localFns ) || !hasNoErrorOrTrace( val ) ) continue;
+                            if( computeMaxBinderDepth( val ) >= 24 ) continue;
+                            if( referencesAny( val, shadowSet ) ) continue;
+                            let allUsersSunk = true;
+                            for( const u of sibUsers.get( c )! )
+                            {
+                                if( listSet.has( u ) && !sunkSet.has( u ) ) { allUsersSunk = false; break; }
+                            }
+                            if( !allUsersSunk ) continue;
+                            sunkSet.add( c );
+                        }
+                        if( sunkSet.size > 0 )
+                        {
+                            const sunk: symbol[] = [];
+                            const kept: symbol[] = [];
+                            for( const c of list )
+                            {
+                                if( sunkSet.has( c ) ) sunk.push( c );
+                                else kept.push( c );
+                            }
+                            const sub = sinkCascade( sunk, target.fn.body );
+                            if( sub.kept.length > 0 )
+                            {
+                                let newInner = target.fn.body;
+                                for( let i = sub.kept.length - 1; i >= 0; i-- )
+                                {
+                                    const s = sub.kept[i];
+                                    newInner = new IRApp( new IRFunc( [ s ], newInner ), builtVals.get( s )! );
+                                }
+                                _modifyChildFromTo( target.fn, target.fn.body, newInner );
+                            }
+                            return { kept, sunkSet };
+                        }
+                        return { kept: list, sunkSet: new Set() };
+                    }
+
+                    // Case B: independent impure `Case(Constr 0, [IRFunc(params, body)])`
+                    if(
+                        target instanceof IRCase
+                        && target.continuations.length === 1
+                        && target.continuations[0] instanceof IRFunc
+                        && target.constrTerm instanceof IRConstr
+                        && Number( target.constrTerm.index ) === 0
+                        && !hasTracePoints( target.constrTerm )
+                        && !hasTracePoints( target.continuations[0] )
+                    ) {
+                        const fn = target.continuations[0];
+                        const argSyms = collectFreeVarSet( target.constrTerm );
+                        const shadowSet = new Set<symbol>( fn.params );
+                        const sunkSet = new Set<symbol>();
+                        for( let idx = list.length - 1; idx >= 0; idx-- )
+                        {
+                            const c = list[idx];
+                            if( shadowSet.has( c ) || argSyms.has( c ) ) continue;
+                            const val = builtVals.get( c )!;
+                            if( !isStrictlyTotalExpr( val, localFns ) || !hasNoErrorOrTrace( val ) ) continue;
+                            if( computeMaxBinderDepth( val ) >= 24 ) continue;
+                            if( referencesAny( val, shadowSet ) ) continue;
+                            let allUsersSunk = true;
+                            for( const u of sibUsers.get( c )! )
+                            {
+                                if( listSet.has( u ) && !sunkSet.has( u ) ) { allUsersSunk = false; break; }
+                            }
+                            if( !allUsersSunk ) continue;
+                            sunkSet.add( c );
+                        }
+                        if( sunkSet.size > 0 )
+                        {
+                            const sunk: symbol[] = [];
+                            const kept: symbol[] = [];
+                            for( const c of list )
+                            {
+                                if( sunkSet.has( c ) ) sunk.push( c );
+                                else kept.push( c );
+                            }
+                            const sub = sinkCascade( sunk, fn.body );
+                            if( sub.kept.length > 0 )
+                            {
+                                let newInner = fn.body;
+                                for( let i = sub.kept.length - 1; i >= 0; i-- )
+                                {
+                                    const s = sub.kept[i];
+                                    newInner = new IRApp( new IRFunc( [ s ], newInner ), builtVals.get( s )! );
+                                }
+                                _modifyChildFromTo( fn, fn.body, newInner );
+                            }
+                            return { kept, sunkSet };
+                        }
+                        return { kept: list, sunkSet: new Set() };
+                    }
+
+                    // Case C: multi-branch guard `IRCase(scrut, conts)`
+                    if( target instanceof IRCase && target.continuations.length >= 2 )
+                    {
+                        const nConts = target.continuations.length;
+                        const scrutSyms = collectFreeVarSet( target.constrTerm );
+                        const branchSyms: Set<symbol>[] = [];
+                        for( let bi = 0; bi < nConts; bi++ ) branchSyms.push( collectFreeVarSet( target.continuations[bi] ) );
+
+                        const sinkBranch = new Map<symbol, number>();
+                        for( let idx = list.length - 1; idx >= 0; idx-- )
+                        {
+                            const c = list[idx];
+                            if( scrutSyms.has( c ) ) continue;
+                            const val = builtVals.get( c )!;
+                            if( !isStrictlyTotalExpr( val, localFns ) || !hasNoErrorOrTrace( val ) ) continue;
+                            if( computeMaxBinderDepth( val ) >= 24 ) continue;
+
+                            let targetBi = -1;
+                            let valid = true;
+                            for( let bi = 0; bi < nConts; bi++ )
+                            {
+                                if( branchSyms[bi].has( c ) )
+                                {
+                                    if( targetBi !== -1 && targetBi !== bi ) { valid = false; break; }
+                                    targetBi = bi;
+                                }
+                            }
+                            if( !valid ) continue;
+                            for( const u of sibUsers.get( c )! )
+                            {
+                                if( !listSet.has( u ) ) continue;
+                                const ubi = sinkBranch.get( u );
+                                if( ubi === undefined ) { valid = false; break; }
+                                if( targetBi !== -1 && targetBi !== ubi ) { valid = false; break; }
+                                targetBi = ubi;
+                            }
+                            if( !valid || targetBi === -1 ) continue;
+                            if( target.continuations[targetBi] instanceof IRFunc ) continue;
+                            sinkBranch.set( c, targetBi );
+                        }
+
+                        if( sinkBranch.size > 0 )
+                        {
+                            const sunkByBranch: symbol[][] = Array.from({ length: nConts }, () => [] );
+                            const kept: symbol[] = [];
+                            for( const c of list )
+                            {
+                                const bi = sinkBranch.get( c );
+                                if( bi !== undefined ) sunkByBranch[bi].push( c );
+                                else kept.push( c );
+                            }
+                            for( let bi = 0; bi < nConts; bi++ )
+                            {
+                                const blist = sunkByBranch[bi];
+                                if( blist.length === 0 ) continue;
+                                const sub = sinkCascade( blist, target.continuations[bi] );
+                                if( sub.kept.length > 0 )
+                                {
+                                    let newCont = target.continuations[bi];
+                                    for( let i = sub.kept.length - 1; i >= 0; i-- )
+                                    {
+                                        const s = sub.kept[i];
+                                        newCont = new IRApp( new IRFunc( [ s ], newCont ), builtVals.get( s )! );
+                                    }
+                                    _modifyChildFromTo( target, target.continuations[bi], newCont );
+                                }
+                            }
+                            return { kept, sunkSet: new Set( sinkBranch.keys() ) };
+                        }
+                    }
+
+                    return { kept: list, sunkSet: new Set() };
+                };
+
+                const res = sinkCascade( ordered, t );
+                if( res.sunkSet.size > 0 )
+                {
+                    ordered = res.kept;
+                    for( const s of res.sunkSet )
+                    {
+                        sibNeeds.delete( s );
+                        sibUsers.delete( s );
+                        builtVals.delete( s );
+                    }
+                    for( const k of res.kept )
+                    {
+                        const us = sibUsers.get( k )!;
+                        for( const s of res.sunkSet ) us.delete( s );
+                    }
+                }
+            }
+        }
+
+        const nodeOuterScope = node === ROOT_ID ? outerScope : [];
+        if( ordered.length >= 16 || ( nodeOuterScope.length >= 80 && ordered.length >= 6 ) )
+        {
+            ordered = optimizeNearUsersOrder( ordered, builtVals, t, sibNeeds, sibUsers, minPackSize, nodeOuterScope, inRepeatedScope );
+        }
+        if( ordered.length >= 48 )
+        {
+            if( unpinEarlySmallConstBindings( ordered, builtVals, t, sibNeeds, sibUsers, minPackSize ) )
+            {
+                ordered = optimizeNearUsersOrder( ordered, builtVals, t, sibNeeds, sibUsers, minPackSize, nodeOuterScope, inRepeatedScope );
+            }
         }
         if( ordered.length >= minPackSize )
         {
-            ordered = coalesceIndependentPacks( ordered, builtVals, t, sibNeeds, minPackSize );
+            ordered = coalesceIndependentPacks( ordered, builtVals, t, sibNeeds, minPackSize, nodeOuterScope, inRepeatedScope );
         }
 
         // Partition `ordered` into consecutive mutually-independent groups
@@ -1492,12 +1894,25 @@ function optimizeNearUsersOrder(
     bodyTerm: IRTerm,
     sibNeeds: ReadonlyMap<symbol, Set<symbol>>,
     sibUsers: ReadonlyMap<symbol, Set<symbol>>,
-    minPackSize: number = 5
+    minPackSize: number = 5,
+    outerScope: readonly symbol[] = [],
+    inRepeatedScope: boolean = false
 ): symbol[]
 {
     const nameSet = new Set<symbol>( initialOrder );
+    const outerDepth = outerScope.length;
+    const outerPos = new Map<symbol, number>();
+    for( let i = 0; i < outerDepth; i++ ) outerPos.set( outerScope[i], i );
+    // Exact lovelace overhead per Case(Constr 0) pack header (+19 flat bits, +2 CEK steps)
+    // and per unpacked single-let binding (+3 flat bits, +1 CEK step) relative to one pack.
+    const packCostLv = inRepeatedScope ? 91.0 : 49.4722;
+    const unpackedCostLv = inRepeatedScope ? 33.3 : 12.5486;
+
     type RefEdge = { user: symbol | null; target: symbol; depth: number };
+    type OuterRefEdge = { user: symbol; baseDbn: number };
     const refs: RefEdge[] = [];
+    const outerRefs: OuterRefEdge[] = [];
+    const ordLen = initialOrder.length;
 
     const collectRefs = ( user: symbol | null, term: IRTerm ): void => {
         const stack: Array<{ t: IRTerm; d: number }> = [ { t: term, d: 0 } ];
@@ -1506,7 +1921,22 @@ function optimizeNearUsersOrder(
             const { t, d } = stack.pop()!;
             if( t instanceof IRVar )
             {
-                if( nameSet.has( t.name ) ) refs.push({ user, target: t.name, depth: d });
+                if( nameSet.has( t.name ) )
+                {
+                    refs.push({ user, target: t.name, depth: d });
+                }
+                else if( user !== null && outerDepth > 0 )
+                {
+                    const op = outerPos.get( t.name );
+                    if( op !== undefined )
+                    {
+                        const baseDbn = ( outerDepth - op ) + d;
+                        if( baseDbn + ordLen >= 112 )
+                        {
+                            outerRefs.push({ user, baseDbn });
+                        }
+                    }
+                }
                 continue;
             }
             if( t instanceof IRFunc )
@@ -1532,6 +1962,8 @@ function optimizeNearUsersOrder(
         bindPos.clear();
         evalPos.clear();
         let grpStart = 0;
+        let packCount = 0;
+        let unpackedCount = 0;
         const grpSet = new Set<symbol>();
         for( let i = 0; i < ord.length; i++ )
         {
@@ -1543,12 +1975,15 @@ function optimizeNearUsersOrder(
             }
             if( dep )
             {
-                if( i - grpStart >= minPackSize )
+                const sz = i - grpStart;
+                if( sz >= minPackSize )
                 {
+                    packCount++;
                     for( let k = grpStart; k < i; k++ ) evalPos.set( ord[k], grpStart );
                 }
                 else
                 {
+                    unpackedCount += sz;
                     for( let k = grpStart; k < i; k++ ) evalPos.set( ord[k], k );
                 }
                 grpStart = i;
@@ -1557,32 +1992,45 @@ function optimizeNearUsersOrder(
             bindPos.set( c, i );
             grpSet.add( c );
         }
-        if( ord.length - grpStart >= minPackSize )
+        const tailSz = ord.length - grpStart;
+        if( tailSz >= minPackSize )
         {
+            packCount++;
             for( let k = grpStart; k < ord.length; k++ ) evalPos.set( ord[k], grpStart );
         }
         else
         {
+            unpackedCount += tailSz;
             for( let k = grpStart; k < ord.length; k++ ) evalPos.set( ord[k], k );
         }
         bindPos.set( null, ord.length );
         evalPos.set( null, ord.length );
 
-        let count = 0;
+        let longCount = 0;
+        let nearCount = 0;
         for( let i = 0; i < refs.length; i++ )
         {
             const r = refs[i];
-            if( r.depth + evalPos.get( r.user )! - bindPos.get( r.target )! >= 128 ) count++;
+            const dbn = r.depth + evalPos.get( r.user )! - bindPos.get( r.target )!;
+            if( dbn >= 128 ) longCount++;
+            else if( dbn >= 112 ) nearCount++;
         }
-        return count;
+        for( let i = 0; i < outerRefs.length; i++ )
+        {
+            const r = outerRefs[i];
+            const dbn = r.baseDbn + evalPos.get( r.user )!;
+            if( dbn >= 128 ) longCount++;
+            else if( dbn >= 112 ) nearCount++;
+        }
+        return longCount * 15.0 + packCount * packCostLv + unpackedCount * unpackedCostLv + nearCount * 0.05;
     };
 
     let order = initialOrder.slice();
     let best = scoreLongRefs( order );
-    if( best === 0 ) return order;
+    if( best <= packCostLv + 0.01 ) return order;
 
-    const offsets = [ -64, -32, -16, -8, 8, 16, 32, 64 ];
-    for( let iter = 0; iter < 4; iter++ )
+    const offsets = [ -64, -32, -16, -8, -4, 4, 8, 16, 32, 64 ];
+    for( let iter = 0; iter < 6; iter++ )
     {
         let improved = false;
         const snapshot = order.slice();
@@ -1613,6 +2061,28 @@ function optimizeNearUsersOrder(
                 const q = at + off;
                 if( q >= lo && q <= hi ) cands.add( q );
             }
+            // Include start of every group in `rest` within `[lo, hi]` so unpacked singletons
+            // and fragmented packs can hop directly into existing independent packs!
+            {
+                let gStart = 0;
+                const gSet = new Set<symbol>();
+                for( let k = 0; k < rest.length; k++ )
+                {
+                    let dep = false;
+                    for( const d of sibNeeds.get( rest[k] )! )
+                    {
+                        if( gSet.has( d ) ) { dep = true; break; }
+                    }
+                    if( dep )
+                    {
+                        if( gStart >= lo && gStart <= hi ) cands.add( gStart );
+                        gStart = k;
+                        gSet.clear();
+                    }
+                    gSet.add( rest[k] );
+                }
+                if( gStart >= lo && gStart <= hi ) cands.add( gStart );
+            }
             for( const usr of sibUsers.get( g )! )
             {
                 const p = restPos.get( usr );
@@ -1630,7 +2100,7 @@ function optimizeNearUsersOrder(
                 if( q === at ) continue;
                 const trial = rest.slice( 0, q ).concat( [ g ], rest.slice( q ) );
                 const sc = scoreLongRefs( trial );
-                if( sc < best )
+                if( sc < best - 1e-6 )
                 {
                     best = sc;
                     bestQ = q;
@@ -1640,13 +2110,282 @@ function optimizeNearUsersOrder(
             if( bestQ !== at )
             {
                 order = rest.slice( 0, bestQ ).concat( [ g ], rest.slice( bestQ ) );
-                if( best === 0 ) return order;
+                if( best <= packCostLv + 0.01 ) return order;
             }
         }
+        // Pairwise swap pass: swaps a binding currently incurring `dbn >= 112` refs with a
+        // valid partner across the spine WITHOUT shifting intermediate bindings across the
+        // `127 -> 128` cliff (escapes single-move local minima where moving 1 item shifts 100
+        // neighbors!).
+        if( best > 0 )
+        {
+            const posOf = new Map<symbol, number>();
+            for( let k = 0; k < order.length; k++ ) posOf.set( order[k], k );
+
+            // Refresh `bindPos` / `evalPos` for the current `order`
+            scoreLongRefs( order );
+            const hotSyms = new Set<symbol>();
+            for( let k = 0; k < refs.length; k++ )
+            {
+                const r = refs[k];
+                const dbn = r.depth + evalPos.get( r.user )! - bindPos.get( r.target )!;
+                if( dbn >= 112 )
+                {
+                    hotSyms.add( r.target );
+                    if( r.user !== null ) hotSyms.add( r.user );
+                }
+            }
+            for( let k = 0; k < outerRefs.length; k++ )
+            {
+                const r = outerRefs[k];
+                if( r.baseDbn + evalPos.get( r.user )! >= 112 ) hotSyms.add( r.user );
+            }
+
+            const nOrd = order.length;
+            const loIdx = new Int32Array( nOrd );
+            const hiIdx = new Int32Array( nOrd );
+            const recomputeBounds = (): void => {
+                for( let k = 0; k < nOrd; k++ ) posOf.set( order[k], k );
+                for( let k = 0; k < nOrd; k++ )
+                {
+                    const sym = order[k];
+                    let lo = -1;
+                    for( const d of sibNeeds.get( sym )! )
+                    {
+                        const p = posOf.get( d );
+                        if( p !== undefined && p > lo ) lo = p;
+                    }
+                    let hi = nOrd;
+                    for( const u of sibUsers.get( sym )! )
+                    {
+                        const p = posOf.get( u );
+                        if( p !== undefined && p < hi ) hi = p;
+                    }
+                    loIdx[k] = lo;
+                    hiIdx[k] = hi;
+                }
+            };
+            recomputeBounds();
+
+            for( const sym of hotSyms )
+            {
+                const i = posOf.get( sym );
+                if( i === undefined ) continue;
+                let bestJ = -1;
+                for( let j = 0; j < nOrd; j++ )
+                {
+                    if( j === i ) continue;
+                    const a = i < j ? i : j;
+                    const b = i < j ? j : i;
+                    // Moving `order[a]` to `b` requires `hiIdx[a] > b`;
+                    // moving `order[b]` to `a` requires `loIdx[b] < a`.
+                    if( hiIdx[a] <= b || loIdx[b] >= a ) continue;
+                    const tmp = order[a];
+                    order[a] = order[b];
+                    order[b] = tmp;
+                    const sc = scoreLongRefs( order );
+                    if( sc < best - 1e-6 )
+                    {
+                        best = sc;
+                        bestJ = j;
+                    }
+                    // Undo trial swap
+                    order[b] = order[a];
+                    order[a] = tmp;
+                }
+                if( bestJ !== -1 )
+                {
+                    const tmp = order[i];
+                    order[i] = order[bestJ];
+                    order[bestJ] = tmp;
+                    improved = true;
+                    if( best <= packCostLv + 0.01 ) return order;
+                    recomputeBounds();
+                }
+            }
+        }
+
         if( !improved ) break;
     }
 
     return order;
+}
+
+/**
+ * Unpins small integer constant bindings (1-byte `18b` or 2-byte `26b` flat ints)
+ * that are pinned far ahead of their main cluster of late users by just 1–3 early
+ * setup references (e.g. `M256 = grayHalve(M512, 128)` pinning `128` 90+ slots
+ * ahead of 20 late uses).
+ *
+ * Inlining an `IRConst` into 1–3 early uses has ZERO extra CEK step cost and pays
+ * `(constBits - 12)` flat bits per early use, while floating the shared binding right
+ * next to its late users saves 8 flat bits per eliminated `dbn >= 128` reference.
+ * Applied strictly when `eliminatedLongRefs * 8 > inlinedUses * (constBits - 12)`.
+ */
+function smallIntConstBits( t: IRTerm ): number | undefined
+{
+    if( !( t instanceof IRConst ) || typeof t.value !== "bigint" || hasTracePoints( t ) ) return undefined;
+    const v = t.value;
+    if( v >= -64n && v <= 63n ) return 18;
+    if( v >= -8192n && v <= 8191n ) return 26;
+    if( v >= -1048576n && v <= 1048575n ) return 34;
+    return undefined;
+}
+
+function unpinEarlySmallConstBindings(
+    order: symbol[],
+    builtVals: Map<symbol, IRTerm>,
+    bodyTerm: IRTerm,
+    sibNeeds: Map<symbol, Set<symbol>>,
+    sibUsers: Map<symbol, Set<symbol>>,
+    minPackSize: number
+): boolean
+{
+    const computeEvalPositions = ( ord: readonly symbol[] ): { bindPos: Map<symbol | null, number>; evalPos: Map<symbol | null, number> } => {
+        const bindPos = new Map<symbol | null, number>();
+        const evalPos = new Map<symbol | null, number>();
+        let grpStart = 0;
+        const grpSet = new Set<symbol>();
+        for( let i = 0; i < ord.length; i++ )
+        {
+            const c = ord[i];
+            let dep = false;
+            for( const d of sibNeeds.get( c )! )
+            {
+                if( grpSet.has( d ) ) { dep = true; break; }
+            }
+            if( dep )
+            {
+                for( let k = grpStart; k < i; k++ ) evalPos.set( ord[k], ( i - grpStart >= minPackSize ) ? grpStart : k );
+                grpStart = i;
+                grpSet.clear();
+            }
+            bindPos.set( c, i );
+            grpSet.add( c );
+        }
+        for( let k = grpStart; k < ord.length; k++ ) evalPos.set( ord[k], ( ord.length - grpStart >= minPackSize ) ? grpStart : k );
+        bindPos.set( null, ord.length );
+        evalPos.set( null, ord.length );
+        return { bindPos, evalPos };
+    };
+
+    const collectTargetRefs = ( target: symbol, term: IRTerm ): number[] => {
+        const depths: number[] = [];
+        const stack: Array<{ t: IRTerm; d: number }> = [ { t: term, d: 0 } ];
+        while( stack.length > 0 )
+        {
+            const { t, d } = stack.pop()!;
+            if( t instanceof IRVar )
+            {
+                if( t.name === target ) depths.push( d );
+                continue;
+            }
+            if( t instanceof IRFunc )
+            {
+                stack.push({ t: t.body, d: d + t.params.length });
+                continue;
+            }
+            if( t instanceof IRRecursive )
+            {
+                stack.push({ t: t.body, d: d + 1 });
+                continue;
+            }
+            for( const c of t.children() ) stack.push({ t: c, d });
+        }
+        return depths;
+    };
+
+    let anyChanged = false;
+    const snapshot = order.slice();
+
+    for( const g of snapshot )
+    {
+        const val = builtVals.get( g );
+        if( !val ) continue;
+        const cBits = smallIntConstBits( val );
+        if( cBits === undefined ) continue;
+        if( ( sibNeeds.get( g )?.size ?? 0 ) > 0 ) continue;
+
+        const { bindPos, evalPos } = computeEvalPositions( order );
+        const curPos = bindPos.get( g );
+        if( curPos === undefined ) continue;
+
+        const users = Array.from( sibUsers.get( g ) ?? [] )
+            .filter( u => bindPos.has( u ) )
+            .sort( ( a, b ) => bindPos.get( a )! - bindPos.get( b )! );
+        if( users.length === 0 ) continue;
+
+        const refsPerUser = users.map( u => ({
+            sym: u,
+            ePos: evalPos.get( u )!,
+            bPos: bindPos.get( u )!,
+            depths: collectTargetRefs( g, builtVals.get( u )! ),
+        }));
+        const bodyDepths = collectTargetRefs( g, bodyTerm );
+        const totalUses = refsPerUser.reduce( ( acc, x ) => acc + x.depths.length, bodyDepths.length );
+        if( totalUses < 4 ) continue;
+
+        const countLong = ( atBindPos: number, startUserIdx: number ): number => {
+            let cnt = 0;
+            for( let i = startUserIdx; i < refsPerUser.length; i++ )
+            {
+                const u = refsPerUser[i];
+                for( const d of u.depths ) if( d + u.ePos - atBindPos >= 128 ) cnt++;
+            }
+            for( const d of bodyDepths ) if( d + order.length - atBindPos >= 128 ) cnt++;
+            return cnt;
+        };
+
+        const baseLong = countLong( curPos, 0 );
+        if( baseLong === 0 ) continue;
+
+        let bestK = 0;
+        let bestNetBits = 0;
+        let inlinedUses = 0;
+        const perUseCostBits = cBits - 12;
+
+        for( let k = 1; k <= Math.min( 3, refsPerUser.length ); k++ )
+        {
+            inlinedUses += refsPerUser[ k - 1 ].depths.length;
+            if( inlinedUses > 3 ) break;
+            if( totalUses - inlinedUses < 3 ) break;
+
+            const nextUserPos = k < refsPerUser.length ? refsPerUser[k].bPos : order.length;
+            const targetPos = Math.max( curPos, nextUserPos - 1 );
+            if( targetPos <= curPos + 8 ) continue;
+
+            const newLong = countLong( targetPos, k );
+            const elimLong = baseLong - newLong;
+            const netBits = elimLong * 8 - inlinedUses * perUseCostBits;
+            if( netBits > bestNetBits )
+            {
+                bestNetBits = netBits;
+                bestK = k;
+            }
+        }
+
+        if( bestK === 0 ) continue;
+
+        const replMap = new Map<symbol, IRTerm>([ [ g, val ] ]);
+        for( let i = 0; i < bestK; i++ )
+        {
+            const uSym = refsPerUser[i].sym;
+            const uTerm = builtVals.get( uSym )!;
+            substituteInTracePoints( uTerm, g, val );
+            builtVals.set( uSym, substituteMapCloning( uTerm, replMap ) );
+            sibNeeds.get( uSym )!.delete( g );
+            sibUsers.get( g )!.delete( uSym );
+        }
+
+        // Move `g` right before its first remaining user (or to the end if only `bodyTerm` uses it)
+        const at = order.indexOf( g );
+        order.splice( at, 1 );
+        const destPos = bestK < refsPerUser.length ? order.indexOf( refsPerUser[ bestK ].sym ) : order.length;
+        order.splice( destPos >= 0 ? destPos : order.length, 0, g );
+        anyChanged = true;
+    }
+
+    return anyChanged;
 }
 
 /**
@@ -1659,15 +2398,25 @@ function coalesceIndependentPacks(
     builtVals: ReadonlyMap<symbol, IRTerm>,
     bodyTerm: IRTerm,
     sibNeeds: ReadonlyMap<symbol, Set<symbol>>,
-    minPackSize: number
+    minPackSize: number,
+    outerScope: readonly symbol[] = [],
+    inRepeatedScope: boolean = false
 ): symbol[]
 {
     const n = initialOrder.length;
     if( n < minPackSize ) return initialOrder;
 
     const nameSet = new Set<symbol>( initialOrder );
+    const outerDepth = outerScope.length;
+    const outerPos = new Map<symbol, number>();
+    for( let i = 0; i < outerDepth; i++ ) outerPos.set( outerScope[i], i );
+    const packCostLv = inRepeatedScope ? 91.0 : 49.4722;
+    const unpackedCostLv = inRepeatedScope ? 33.3 : 12.5486;
+
     type RefEdge = { user: symbol | null; target: symbol; depth: number };
+    type OuterRefEdge = { user: symbol; baseDbn: number };
     const refs: RefEdge[] = [];
+    const outerRefs: OuterRefEdge[] = [];
     const collectRefs = ( user: symbol | null, term: IRTerm ): void => {
         const stack: Array<{ t: IRTerm; d: number }> = [ { t: term, d: 0 } ];
         while( stack.length > 0 )
@@ -1675,7 +2424,22 @@ function coalesceIndependentPacks(
             const { t, d } = stack.pop()!;
             if( t instanceof IRVar )
             {
-                if( nameSet.has( t.name ) ) refs.push({ user, target: t.name, depth: d });
+                if( nameSet.has( t.name ) )
+                {
+                    refs.push({ user, target: t.name, depth: d });
+                }
+                else if( user !== null && outerDepth > 0 )
+                {
+                    const op = outerPos.get( t.name );
+                    if( op !== undefined )
+                    {
+                        const baseDbn = ( outerDepth - op ) + d;
+                        if( baseDbn + n >= 112 )
+                        {
+                            outerRefs.push({ user, baseDbn });
+                        }
+                    }
+                }
                 continue;
             }
             if( t instanceof IRFunc )
@@ -1694,28 +2458,83 @@ function coalesceIndependentPacks(
     for( const s of initialOrder ) collectRefs( s, builtVals.get( s )! );
     collectRefs( null, bodyTerm );
 
-    const pos = new Map<symbol | null, number>();
-    const scoreLongRefs = ( ord: readonly symbol[] ): number => {
-        pos.clear();
-        for( let i = 0; i < ord.length; i++ ) pos.set( ord[i], i );
-        pos.set( null, ord.length );
-        let count = 0;
+    const bindPos = new Map<symbol | null, number>();
+    const evalPos = new Map<symbol | null, number>();
+    const scoreOrder = ( ord: readonly symbol[] ): number => {
+        bindPos.clear();
+        evalPos.clear();
+        let gStart = 0;
+        let packCount = 0;
+        let unpackedCount = 0;
+        const gSet = new Set<symbol>();
+        for( let i = 0; i < ord.length; i++ )
+        {
+            const c = ord[i];
+            let dep = false;
+            for( const d of sibNeeds.get( c )! )
+            {
+                if( gSet.has( d ) ) { dep = true; break; }
+            }
+            if( dep )
+            {
+                const sz = i - gStart;
+                if( sz >= minPackSize )
+                {
+                    packCount++;
+                    for( let k = gStart; k < i; k++ ) evalPos.set( ord[k], gStart );
+                }
+                else
+                {
+                    unpackedCount += sz;
+                    for( let k = gStart; k < i; k++ ) evalPos.set( ord[k], k );
+                }
+                gStart = i;
+                gSet.clear();
+            }
+            bindPos.set( c, i );
+            gSet.add( c );
+        }
+        const tailSz = ord.length - gStart;
+        if( tailSz >= minPackSize )
+        {
+            packCount++;
+            for( let k = gStart; k < ord.length; k++ ) evalPos.set( ord[k], gStart );
+        }
+        else
+        {
+            unpackedCount += tailSz;
+            for( let k = gStart; k < ord.length; k++ ) evalPos.set( ord[k], k );
+        }
+        bindPos.set( null, ord.length );
+        evalPos.set( null, ord.length );
+
+        let longCnt = 0;
+        let nearCnt = 0;
         for( let i = 0; i < refs.length; i++ )
         {
             const r = refs[i];
-            if( r.depth + pos.get( r.user )! - pos.get( r.target )! >= 128 ) count++;
+            const dbn = r.depth + evalPos.get( r.user )! - bindPos.get( r.target )!;
+            if( dbn >= 128 ) longCnt++;
+            else if( dbn >= 112 ) nearCnt++;
         }
-        return count;
+        for( let i = 0; i < outerRefs.length; i++ )
+        {
+            const r = outerRefs[i];
+            const dbn = r.baseDbn + evalPos.get( r.user )!;
+            if( dbn >= 128 ) longCnt++;
+            else if( dbn >= 112 ) nearCnt++;
+        }
+        return longCnt * 15.0 + packCount * packCostLv + unpackedCount * unpackedCostLv + nearCnt * 0.05;
     };
 
     let order = initialOrder.slice();
-    let curLong = scoreLongRefs( order );
-    const WINDOW = 24;
+    let curScore = scoreOrder( order );
+    const WINDOW = 32;
 
     // Repeatedly coalesce runs left-to-right: whenever `order[i]` starts a dependency
     // break against the current independent group `order[grpStart..i-1]`, pull any
     // binding `order[j]` (`i < j <= i + WINDOW`) that is independent of `order[grpStart..j-1]`
-    // into the current group if doing so does not increase `dbn >= 128` references.
+    // into the current group whenever total exact lovelace cost does not increase.
     let grpStart = 0;
     const grpSet = new Set<symbol>();
     let i = 0;
@@ -1752,11 +2571,11 @@ function coalesceIndependentPacks(
                 {
                     // Trial move `cand` from `j` to `i`
                     const trial = order.slice( 0, i ).concat( [ cand ], order.slice( i, j ), order.slice( j + 1 ) );
-                    const sc = scoreLongRefs( trial );
-                    if( sc <= curLong )
+                    const sc = scoreOrder( trial );
+                    if( sc <= curScore + 1e-6 )
                     {
                         order = trial;
-                        curLong = sc;
+                        curScore = sc;
                         grpSet.add( cand );
                         i++;
                         pulled = true;
@@ -1791,6 +2610,109 @@ function coalesceIndependentPacks(
  * for every collateral un-aliased variable shifted from `dbn == 127` to `128`.
  */
 const MAX_CHECKPOINT_ALIASES = 48;
+
+function collectVarUseStats(
+    root: IRTerm
+): { varRefCounts: Map<symbol, number>; saturatedOnceSyms: Set<symbol> }
+{
+    const varRefCounts = new Map<symbol, number>();
+    const singleOcc = new Map<symbol, IRVar>();
+    const closureArity = new Map<symbol, number>();
+
+    const peelCurriedArity = ( rhs: IRTerm ): number => {
+        let cur: IRTerm = rhs;
+        while( true )
+        {
+            if( cur instanceof IRApp && cur.fn instanceof IRFunc && cur.fn.params.length === 1 )
+            {
+                cur = cur.fn.body;
+                continue;
+            }
+            if(
+                cur instanceof IRCase
+                && cur.continuations.length === 1
+                && cur.continuations[0] instanceof IRFunc
+                && cur.constrTerm instanceof IRConstr
+                && Number( cur.constrTerm.index ) === 0
+                && cur.continuations[0].params.length === cur.constrTerm.fields.length
+            ) {
+                cur = cur.continuations[0].body;
+                continue;
+            }
+            break;
+        }
+        let arity = 0;
+        while( cur instanceof IRFunc )
+        {
+            arity += Math.max( 1, cur.params.length );
+            cur = cur.body;
+        }
+        return arity;
+    };
+
+    const st: IRTerm[] = [ root ];
+    while( st.length > 0 )
+    {
+        const t = st.pop()!;
+        if( t instanceof IRVar )
+        {
+            const n = ( varRefCounts.get( t.name ) ?? 0 ) + 1;
+            varRefCounts.set( t.name, n );
+            if( n === 1 ) singleOcc.set( t.name, t );
+            else singleOcc.delete( t.name );
+            continue;
+        }
+        if( t instanceof IRApp && t.fn instanceof IRFunc && t.fn.params.length === 1 )
+        {
+            const ar = peelCurriedArity( t.arg );
+            if( ar > 0 ) closureArity.set( t.fn.params[0], ar );
+        }
+        else if(
+            t instanceof IRCase
+            && t.continuations.length === 1
+            && t.continuations[0] instanceof IRFunc
+            && t.constrTerm instanceof IRConstr
+            && Number( t.constrTerm.index ) === 0
+            && t.continuations[0].params.length === t.constrTerm.fields.length
+        ) {
+            const fn = t.continuations[0];
+            for( let i = 0; i < fn.params.length; i++ )
+            {
+                const ar = peelCurriedArity( t.constrTerm.fields[i] );
+                if( ar > 0 ) closureArity.set( fn.params[i], ar );
+            }
+        }
+        for( const c of t.children() ) st.push( c );
+    }
+
+    const saturatedOnceSyms = new Set<symbol>();
+    for( const [ sym, occ ] of singleOcc )
+    {
+        const ar = closureArity.get( sym );
+        if( ar === undefined || ar <= 0 ) continue;
+        // Count direct arguments applied to `occ` at its unique call site
+        let applied = 0;
+        let cur: IRTerm = occ;
+        while( cur.parent instanceof IRApp && cur.parent.fn === cur )
+        {
+            applied++;
+            cur = cur.parent;
+        }
+        if(
+            applied === 0
+            && occ.parent instanceof IRCase
+            && occ.parent.continuations.length === 1
+            && occ.parent.continuations[0] === occ
+            && occ.parent.constrTerm instanceof IRConstr
+            && Number( occ.parent.constrTerm.index ) === 0
+        ) {
+            applied = occ.parent.constrTerm.fields.length;
+        }
+        if( applied >= ar ) saturatedOnceSyms.add( sym );
+    }
+
+    return { varRefCounts, saturatedOnceSyms };
+}
 
 function countAllVarRefs( root: IRTerm ): Map<symbol, number>
 {
@@ -1890,7 +2812,7 @@ function shortenLongDeBruijnRefs( root: IRTerm ): IRTerm
             && !hasTracePoints( node )
             && isSpineOrEntryNode( node )
         ) {
-            const cp = tryInsertAliasesAround( node, scope, /* rewriteAllUses */ true, execMult );
+            const cp = tryInsertAliasesAround( node, scope, /* rewriteAllUses */ true, execMult, /* minOrigDbn */ forceEntryCp ? 48 : 64 );
             if( cp.addedAliases.length > 0 )
             {
                 for( const a of cp.addedAliases ) scope.push( a );
@@ -1964,7 +2886,7 @@ function shortenLongDeBruijnRefs( root: IRTerm ): IRTerm
             // deep spines also get short de Bruijn indices!
             if( scope.length >= 80 )
             {
-                const cp = tryInsertAliasesAround( node, scope, /* rewriteAllUses */ innerExecMult === 1, execMult );
+                const cp = tryInsertAliasesAround( node, scope, /* rewriteAllUses */ innerExecMult === 1, execMult, /* minOrigDbn */ 48 );
                 if( cp.addedAliases.length > 0 )
                 {
                     for( const a of cp.addedAliases ) scope.push( a );
@@ -2118,7 +3040,8 @@ function tryInsertAliasesAround(
     target: IRTerm,
     outerScope: readonly symbol[],
     rewriteAllUses: boolean,
-    execMult: number = 1
+    execMult: number = 1,
+    minOrigDbn: number = 48
 ): { wrapped: IRTerm; addedAliases: symbol[] }
 {
     const outerPos = new Map<symbol, number>();
@@ -2170,6 +3093,11 @@ function tryInsertAliasesAround(
     const candidates: symbol[] = [];
     for( const [ sym, refs ] of refsBySym )
     {
+        // Avoid prematurely aliasing variables that are still close (`origDbn < minOrigDbn`)
+        // at an intermediate spine checkpoint — a deeper checkpoint closer to the actual
+        // consumer body handles them without shifting earlier sibling bindings past 127!
+        const origDbn = baseDepth - 1 - outerPos.get( sym )!;
+        if( origDbn < minOrigDbn ) continue;
         let longish = 0;
         for( const r of refs )
         {
@@ -2310,6 +3238,46 @@ function tryInsertAliasesAround(
 
     if( parent ) _modifyChildFromTo( parent, target, wrapped );
     return { wrapped, addedAliases: toAlias.map( a => a.alias ) };
+}
+
+function collectFreeVarSet( root: IRTerm ): Set<symbol>
+{
+    const syms = new Set<symbol>();
+    const st: IRTerm[] = [ root ];
+    while( st.length > 0 )
+    {
+        const t = st.pop()!;
+        if( t instanceof IRVar )
+        {
+            syms.add( t.name );
+            continue;
+        }
+        for( const c of t.children() ) st.push( c );
+    }
+    return syms;
+}
+
+function computeMaxBinderDepth( root: IRTerm ): number
+{
+    let maxD = 0;
+    const st: Array<{ t: IRTerm; d: number }> = [ { t: root, d: 0 } ];
+    while( st.length > 0 )
+    {
+        const { t, d } = st.pop()!;
+        if( d > maxD ) maxD = d;
+        if( t instanceof IRFunc )
+        {
+            st.push({ t: t.body, d: d + t.params.length });
+            continue;
+        }
+        if( t instanceof IRRecursive )
+        {
+            st.push({ t: t.body, d: d + 1 });
+            continue;
+        }
+        for( const c of t.children() ) st.push({ t: c, d });
+    }
+    return maxD;
 }
 
 function isSmallExpr( t: IRTerm ): boolean

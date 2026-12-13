@@ -820,6 +820,36 @@ function isInlinableClosureAfterLetPreamble( t: IRTerm ): boolean
     return cur instanceof IRFunc && !isDirectLargeFunc( cur );
 }
 
+function returnsDirectConstr( fn: IRFunc ): boolean
+{
+    let cur: IRTerm = fn;
+    for( let steps = 0; steps < 64; steps++ )
+    {
+        if( cur instanceof IRFunc )
+        {
+            cur = cur.body;
+            continue;
+        }
+        if( cur instanceof IRApp && cur.fn instanceof IRFunc && cur.fn.params.length === 1 )
+        {
+            cur = cur.fn.body;
+            continue;
+        }
+        if(
+            cur instanceof IRCase
+            && cur.constrTerm instanceof IRConstr
+            && Number( cur.constrTerm.index ) === 0
+            && cur.continuations.length === 1
+            && cur.continuations[0] instanceof IRFunc
+        ) {
+            cur = cur.continuations[0].body;
+            continue;
+        }
+        break;
+    }
+    return cur instanceof IRConstr;
+}
+
 function isDirectLargeFunc( t: IRTerm ): boolean
 {
     let cur: IRTerm = t;
@@ -828,13 +858,17 @@ function isDirectLargeFunc( t: IRTerm ): boolean
         cur = cur instanceof IRHoisted ? cur.hoisted : cur.value;
     }
     if( !( cur instanceof IRFunc ) ) return false;
+    // Allow larger single-use functions when they directly return an `IRConstr`
+    // (struct/tuple) so downstream case-of-known-constructor fusion eliminates
+    // both the closure call and the intermediate constructor allocation.
+    const limit = returnsDirectConstr( cur ) ? 1500 : 700;
     let n = 0;
     const st: IRTerm[] = [ cur ];
     while( st.length > 0 )
     {
         const x = st.pop()!;
         n++;
-        if( n >= 700 ) return true;
+        if( n >= limit ) return true;
         for( const c of x.children() ) st.push( c );
     }
     return false;

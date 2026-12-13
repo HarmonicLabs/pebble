@@ -87,7 +87,8 @@ function collectOnceEvaluatedBinders(
         }
     }
 
-    // Identify entry lambda sitting at the tail of the top-level let/case spine.
+    // Identify the validator entry lambda chain (`\p1 -> \p2 -> ... -> body`)
+    // sitting at the tail of the top-level let/case spine.
     const entryLambdas = new Set<IRTerm>();
     {
         let cur: IRTerm | undefined = root;
@@ -95,7 +96,11 @@ function collectOnceEvaluatedBinders(
         {
             if( cur instanceof IRFunc )
             {
-                entryLambdas.add( cur );
+                while( cur instanceof IRFunc )
+                {
+                    entryLambdas.add( cur );
+                    cur = cur.body;
+                }
                 break;
             }
             if(
@@ -115,24 +120,77 @@ function collectOnceEvaluatedBinders(
         }
     }
 
+    // Identify all hot closures (closures that may execute more than once):
+    // - Any `IRRecursive`
+    // - Any `IRFunc` that is not an entry lambda, let-continuation (`App(fn, arg)`),
+    //   or `Case` continuation, UNLESS it is bound to a single-use let variable that
+    //   is never referenced from inside any hot closure (propagated to fixpoint).
+    const markedHotClosures = new Set<IRTerm>();
+    const singleUseClosureBySym = new Map<symbol, IRFunc>();
+    const hotWorklist: IRTerm[] = [];
+    {
+        const st: IRTerm[] = [ root ];
+        while( st.length > 0 )
+        {
+            const node = st.pop()!;
+            if( node instanceof IRRecursive )
+            {
+                markedHotClosures.add( node );
+                hotWorklist.push( node );
+            }
+            else if( node instanceof IRFunc && node !== root && !entryLambdas.has( node ) )
+            {
+                const p = node.parent;
+                const isLetOrCaseCont =
+                    ( p instanceof IRApp && p.fn === node )
+                    || ( p instanceof IRCase && p.constrTerm !== node );
+                if( p && !isLetOrCaseCont )
+                {
+                    const boundSym = findEnclosingLetBoundSym( node );
+                    if( boundSym !== undefined && ( varRefCounts.get( boundSym ) ?? 0 ) <= 1 )
+                    {
+                        singleUseClosureBySym.set( boundSym, node );
+                    }
+                    else
+                    {
+                        markedHotClosures.add( node );
+                        hotWorklist.push( node );
+                    }
+                }
+            }
+            for( const c of node.children() ) st.push( c );
+        }
+
+        // Propagate hotness to any single-use closure referenced inside a hot closure
+        // (e.g. `k1Round` referenced once inside 24-call `mkRound`, or `k1Perm` inside `keccak1Block`).
+        const visitedHot = new Set<IRTerm>();
+        while( hotWorklist.length > 0 )
+        {
+            const sub = hotWorklist.pop()!;
+            const inner: IRTerm[] = [ sub ];
+            while( inner.length > 0 )
+            {
+                const n = inner.pop()!;
+                if( visitedHot.has( n ) ) continue;
+                visitedHot.add( n );
+                if( n instanceof IRVar )
+                {
+                    const targetFn = singleUseClosureBySym.get( n.name );
+                    if( targetFn && !markedHotClosures.has( targetFn ) )
+                    {
+                        markedHotClosures.add( targetFn );
+                        hotWorklist.push( targetFn );
+                    }
+                    continue;
+                }
+                for( const c of n.children() ) inner.push( c );
+            }
+        }
+    }
+
     function isHotClosure( node: IRTerm ): boolean
     {
-        if( node instanceof IRRecursive ) return true;
-        if( !( node instanceof IRFunc ) ) return false;
-        if( node === root || entryLambdas.has( node ) ) return false;
-        const p = node.parent;
-        if( !p ) return false;
-        if( p instanceof IRApp && p.fn === node ) return false;
-        if( p instanceof IRCase && p.constrTerm !== node ) return false;
-        // Curried lambda chain inside an entry lambda (`\pk -> \msg -> \sig -> ...`)
-        if( p instanceof IRFunc && p.body === node && !isHotClosure( p ) ) return false;
-        // Single-use let-bound closure (possibly wrapped in a local let/case preamble)
-        const boundSym = findEnclosingLetBoundSym( node );
-        if( boundSym !== undefined && ( varRefCounts.get( boundSym ) ?? 0 ) <= 1 )
-        {
-            return false;
-        }
-        return true;
+        return markedHotClosures.has( node );
     }
 
     const binders = new Map<symbol, BinderInfo>();
@@ -435,20 +493,28 @@ function deduplicateFirstArgPartials( root: IRTerm ): IRTerm
 
     for( const g of groups.values() )
     {
-        // Skip direct let-RHS duplicates (e.g. `let f = B K` already bound once)
-        const live = g.nodes.filter( n => {
-            if( !n.parent ) return false;
-            if( n.parent instanceof IRApp && n.parent.arg === n && n.parent.fn instanceof IRFunc ) return false;
+        // Include direct let-RHS duplicates (e.g. `let f = B K` hoisted independently
+        // inside a closure by `hoistLoopInvariantPartialBuiltins` while `B K` also
+        // appears inline or in a sibling closure). Replacing a let-RHS with the shared
+        // `IRVar(sym)` leaves a trivial `let f = sym` alias that `scopeAndOrderBindings`
+        // eliminates, so each replaced let-RHS pays ZERO net binding overhead!
+        const isLetRhs = ( n: IRApp ): boolean => {
+            if( n.parent instanceof IRApp && n.parent.arg === n && n.parent.fn instanceof IRFunc ) return true;
             if(
                 n.parent instanceof IRConstr
                 && Number( n.parent.index ) === 0
                 && n.parent.parent instanceof IRCase
                 && n.parent.parent.continuations.length === 1
                 && n.parent.parent.continuations[0] instanceof IRFunc
-            ) return false;
-            return true;
-        });
+            ) return true;
+            return false;
+        };
+
+        const live = g.nodes.filter( n => n.parent !== undefined );
         if( live.length < 2 ) continue;
+
+        let nBound = 0;
+        for( const n of live ) if( isLetRhs( n ) ) nBound++;
 
         const freeSyms: symbol[] = [];
         if( g.fnVarSym ) freeSyms.push( g.fnVarSym );
@@ -458,25 +524,38 @@ function deduplicateFirstArgPartials( root: IRTerm ): IRTerm
 
         // Profitability gate: top-level bindings (`owner === null`) shift downstream
         // de Bruijn indices toward the 128-byte boundary, so require substantial bit
-        // savings (or hot-closure step savings) before adding a top-level partial.
+        // savings (or hot-closure step savings, or eliminating an existing let-RHS binding!).
         const rhsBits = 4 + estimateFlatBits( g.fnSample ) + estimateFlatBits( g.argSample );
-        const savingBits = ( rhsBits - 12 ) * live.length - ( rhsBits + 6 );
+        // Each replaced let-RHS eliminates a binding (saves ~8 header bits + 12 var bits = ~20 bits)
+        const savingBits = ( rhsBits - 12 ) * ( live.length - nBound ) + ( rhsBits + 8 ) * nBound - ( rhsBits + 6 );
         let hotUses = 0;
         for( const n of live ) if( nodeInHot.has( n ) ) hotUses++;
 
         if( owner === null )
         {
-            if( live.length < 3 ) continue;
-            // Require >= 48 bits (~6B) gross savings on cold top-level partials,
-            // or >= 24 bits when at least one use is inside a repeated/hot closure.
-            const minTopSave = hotUses > 0 ? 24 : 48;
-            if( savingBits < minTopSave ) continue;
+            if( nBound === 0 )
+            {
+                if( hotUses === 0 )
+                {
+                    if( live.length < 3 || savingBits < 32 ) continue;
+                }
+                else if( live.length === 2 )
+                {
+                    if( savingBits < -12 ) continue;
+                }
+                else
+                {
+                    if( savingBits < 24 ) continue;
+                }
+            }
+            else if( savingBits < 12 )
+            {
+                continue;
+            }
         }
         else
         {
-            // Local scope: allow 2-use partial factoring when flat bits strictly win
-            // (e.g. `sliceByteString 1024`) or when used inside a hot closure.
-            const minLocalSave = hotUses > 0 ? 0 : 12;
+            const minLocalSave = ( hotUses > 0 || nBound > 0 ) ? -12 : 12;
             if( savingBits < minLocalSave ) continue;
         }
 
