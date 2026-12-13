@@ -22,9 +22,13 @@ import {
     Machine,
 } from "@harmoniclabs/plutus-machine";
 
+import type { UplcMark, UplcMarks } from "../../sourceMap/uplcMarks";
+
 export interface FoldClosedConstantsOptions {
     /** Total extra bytes allowed beyond original term sizes across greedy folds (default 0: never grow). */
     extraByteBudget?: number;
+    /** Optional source-map marks recorded by `ToUplcCtx`; preserved on replacements and used to protect stripped trace anchors. */
+    marks?: UplcMarks;
 }
 
 const EVAL_BUDGET = new ExBudget({
@@ -404,87 +408,176 @@ function countDbnUses( node: UPLCTerm, targetDbn: number ): number
     return count;
 }
 
-function shiftFreeVars( node: UPLCTerm, delta: number, cutoff: number ): UPLCTerm
+function subtreeHasTracePoints( term: UPLCTerm, marks: UplcMarks | undefined ): boolean
+{
+    if( marks === undefined || marks.size === 0 ) return false;
+    const stack: UPLCTerm[] = [ term ];
+    while( stack.length > 0 )
+    {
+        const t = stack.pop()!;
+        const m = marks.get( t );
+        if( m?.tracePoints !== undefined && m.tracePoints.length > 0 ) return true;
+        if( t instanceof Delay ) stack.push( t.delayedTerm );
+        else if( t instanceof Lambda ) stack.push( t.body );
+        else if( t instanceof Force ) stack.push( t.forced );
+        else if( t instanceof Application ) stack.push( t.func, t.arg );
+        else if( t instanceof Constr ) for( const c of t.terms ) stack.push( c );
+        else if( t instanceof Case )
+        {
+            stack.push( t.constrTerm );
+            for( const c of t.continuations ) stack.push( c );
+        }
+    }
+    return false;
+}
+
+function findFirstMarkRange( term: UPLCTerm, marks: UplcMarks ): UplcMark | undefined
+{
+    const stack: UPLCTerm[] = [ term ];
+    while( stack.length > 0 )
+    {
+        const t = stack.pop()!;
+        const m = marks.get( t );
+        if( m?.range ) return m;
+        if( t instanceof Delay ) stack.push( t.delayedTerm );
+        else if( t instanceof Lambda ) stack.push( t.body );
+        else if( t instanceof Force ) stack.push( t.forced );
+        else if( t instanceof Application ) stack.push( t.arg, t.func );
+        else if( t instanceof Constr ) for( let i = t.terms.length - 1; i >= 0; i-- ) stack.push( t.terms[i] );
+        else if( t instanceof Case )
+        {
+            for( let i = t.continuations.length - 1; i >= 0; i-- ) stack.push( t.continuations[i] );
+            stack.push( t.constrTerm );
+        }
+    }
+    return undefined;
+}
+
+function copyMarkToReplacement(
+    orig: UPLCTerm,
+    replacement: UPLCTerm,
+    marks: UplcMarks | undefined,
+    fallbackMark?: UplcMark,
+): void
+{
+    if( marks === undefined ) return;
+    if( marks.has( replacement ) ) return;
+    const origMark = fallbackMark ?? marks.get( orig ) ?? findFirstMarkRange( orig, marks );
+    if( origMark !== undefined )
+    {
+        marks.set( replacement, { range: origMark.range } );
+    }
+}
+
+function shiftFreeVars( node: UPLCTerm, delta: number, cutoff: number, marks?: UplcMarks ): UPLCTerm
 {
     if( node instanceof UPLCVar )
     {
         const dbn = Number( node.deBruijn );
-        return dbn >= cutoff ? new UPLCVar( dbn + delta ) : node;
+        if( dbn >= cutoff )
+        {
+            const next = new UPLCVar( dbn + delta );
+            const m = marks?.get( node );
+            if( m !== undefined ) marks!.set( next, m );
+            return next;
+        }
+        return node;
     }
     if( node instanceof Lambda )
     {
-        node.body = shiftFreeVars( node.body, delta, cutoff + 1 );
+        node.body = shiftFreeVars( node.body, delta, cutoff + 1, marks );
         return node;
     }
     if( node instanceof Delay )
     {
-        node.delayedTerm = shiftFreeVars( node.delayedTerm, delta, cutoff );
+        node.delayedTerm = shiftFreeVars( node.delayedTerm, delta, cutoff, marks );
         return node;
     }
     if( node instanceof Force )
     {
-        node.forced = shiftFreeVars( node.forced, delta, cutoff );
+        node.forced = shiftFreeVars( node.forced, delta, cutoff, marks );
         return node;
     }
     if( node instanceof Application )
     {
-        node.func = shiftFreeVars( node.func, delta, cutoff );
-        node.arg = shiftFreeVars( node.arg, delta, cutoff );
+        node.func = shiftFreeVars( node.func, delta, cutoff, marks );
+        node.arg = shiftFreeVars( node.arg, delta, cutoff, marks );
         return node;
     }
     if( node instanceof Constr )
     {
-        for( let i = 0; i < node.terms.length; i++ ) node.terms[i] = shiftFreeVars( node.terms[i], delta, cutoff );
+        for( let i = 0; i < node.terms.length; i++ ) node.terms[i] = shiftFreeVars( node.terms[i], delta, cutoff, marks );
         return node;
     }
     if( node instanceof Case )
     {
-        node.constrTerm = shiftFreeVars( node.constrTerm, delta, cutoff );
-        for( let i = 0; i < node.continuations.length; i++ ) node.continuations[i] = shiftFreeVars( node.continuations[i], delta, cutoff );
+        node.constrTerm = shiftFreeVars( node.constrTerm, delta, cutoff, marks );
+        for( let i = 0; i < node.continuations.length; i++ ) node.continuations[i] = shiftFreeVars( node.continuations[i], delta, cutoff, marks );
         return node;
     }
     return node;
 }
 
-function replaceVarZeroWithConstAndUnshift( node: UPLCTerm, constVal: UPLCConst, depth: number ): UPLCTerm
+function replaceVarZeroWithConstAndUnshift(
+    node: UPLCTerm,
+    constVal: UPLCConst,
+    depth: number,
+    marks?: UplcMarks,
+    constMark?: UplcMark,
+): UPLCTerm
 {
     if( node instanceof UPLCVar )
     {
         const dbn = Number( node.deBruijn );
-        if( dbn === depth ) return constVal.clone();
-        if( dbn > depth ) return new UPLCVar( dbn - 1 );
+        if( dbn === depth )
+        {
+            const cloned = constVal.clone();
+            if( marks !== undefined )
+            {
+                const m = constMark ?? marks.get( node );
+                if( m !== undefined ) marks.set( cloned, { range: m.range } );
+            }
+            return cloned;
+        }
+        if( dbn > depth )
+        {
+            const next = new UPLCVar( dbn - 1 );
+            const m = marks?.get( node );
+            if( m !== undefined ) marks!.set( next, m );
+            return next;
+        }
         return node;
     }
     if( node instanceof Lambda )
     {
-        node.body = replaceVarZeroWithConstAndUnshift( node.body, constVal, depth + 1 );
+        node.body = replaceVarZeroWithConstAndUnshift( node.body, constVal, depth + 1, marks, constMark );
         return node;
     }
     if( node instanceof Delay )
     {
-        node.delayedTerm = replaceVarZeroWithConstAndUnshift( node.delayedTerm, constVal, depth );
+        node.delayedTerm = replaceVarZeroWithConstAndUnshift( node.delayedTerm, constVal, depth, marks, constMark );
         return node;
     }
     if( node instanceof Force )
     {
-        node.forced = replaceVarZeroWithConstAndUnshift( node.forced, constVal, depth );
+        node.forced = replaceVarZeroWithConstAndUnshift( node.forced, constVal, depth, marks, constMark );
         return node;
     }
     if( node instanceof Application )
     {
-        node.func = replaceVarZeroWithConstAndUnshift( node.func, constVal, depth );
-        node.arg = replaceVarZeroWithConstAndUnshift( node.arg, constVal, depth );
+        node.func = replaceVarZeroWithConstAndUnshift( node.func, constVal, depth, marks, constMark );
+        node.arg = replaceVarZeroWithConstAndUnshift( node.arg, constVal, depth, marks, constMark );
         return node;
     }
     if( node instanceof Constr )
     {
-        for( let i = 0; i < node.terms.length; i++ ) node.terms[i] = replaceVarZeroWithConstAndUnshift( node.terms[i], constVal, depth );
+        for( let i = 0; i < node.terms.length; i++ ) node.terms[i] = replaceVarZeroWithConstAndUnshift( node.terms[i], constVal, depth, marks, constMark );
         return node;
     }
     if( node instanceof Case )
     {
-        node.constrTerm = replaceVarZeroWithConstAndUnshift( node.constrTerm, constVal, depth );
-        for( let i = 0; i < node.continuations.length; i++ ) node.continuations[i] = replaceVarZeroWithConstAndUnshift( node.continuations[i], constVal, depth );
+        node.constrTerm = replaceVarZeroWithConstAndUnshift( node.constrTerm, constVal, depth, marks, constMark );
+        for( let i = 0; i < node.continuations.length; i++ ) node.continuations[i] = replaceVarZeroWithConstAndUnshift( node.continuations[i], constVal, depth, marks, constMark );
         return node;
     }
     return node;
@@ -505,6 +598,7 @@ export function foldClosedConstantsAndReturnRoot(
 ): UPLCTerm
 {
     const extraByteBudget = options?.extraByteBudget ?? 0;
+    const marks = options?.marks;
     const unlimitedSize = extraByteBudget === Number.POSITIVE_INFINITY;
     let remainingExtraBits = unlimitedSize
         ? Number.POSITIVE_INFINITY
@@ -512,6 +606,7 @@ export function foldClosedConstantsAndReturnRoot(
 
     const topValues: ( CEKValueObj | undefined )[] = [];
     const dischargedTop: ( UPLCTerm | undefined )[] = [];
+    const topMarks: ( UplcMark | undefined )[] = [];
 
     function findExactTopVar(
         evaluated: { value: CEKValueObj },
@@ -630,6 +725,7 @@ export function foldClosedConstantsAndReturnRoot(
 
         if(
             isFoldableRedex( term )
+            && !subtreeHasTracePoints( term, marks )
             && canCloseWithTopValues( term, localDepth, topValues )
         ) {
             const closed = localDepth === 0 && topValues.length === 0
@@ -639,7 +735,31 @@ export function foldClosedConstantsAndReturnRoot(
             if( evaluated && isPureConstantValue( evaluated.value ) )
             {
                 const replacement = pickFoldedReplacement( term, localDepth, evaluated );
-                if( replacement ) return replacement;
+                if( replacement )
+                {
+                    let fallbackMark: UplcMark | undefined;
+                    if( marks !== undefined && term instanceof Force )
+                    {
+                        if( term.forced instanceof UPLCVar )
+                        {
+                            const dbn = Number( term.forced.deBruijn );
+                            const topDbn = dbn - localDepth;
+                            if( topDbn >= 0 && topDbn < topMarks.length )
+                            {
+                                fallbackMark = topMarks[ topMarks.length - 1 - topDbn ];
+                            }
+                        }
+                        else if( term.forced instanceof Delay )
+                        {
+                            fallbackMark =
+                                marks.get( term.forced.delayedTerm )
+                                ?? findFirstMarkRange( term.forced.delayedTerm, marks )
+                                ?? marks.get( term.forced );
+                        }
+                    }
+                    copyMarkToReplacement( term, replacement, marks, fallbackMark );
+                    return replacement;
+                }
             }
         }
 
@@ -654,9 +774,11 @@ export function foldClosedConstantsAndReturnRoot(
         {
             topValues.push( undefined );
             dischargedTop.push( undefined );
+            topMarks.push( undefined );
             node.body = walkTopSpine( node.body );
             topValues.pop();
             dischargedTop.pop();
+            topMarks.pop();
             return node;
         }
 
@@ -667,10 +789,14 @@ export function foldClosedConstantsAndReturnRoot(
         ) {
             const lam = node.func;
             node.arg = extraByteBudget > 0 ? walkTopSpine( node.arg ) : foldBottomUp( node.arg, 0 );
+            const argMark = marks !== undefined
+                ? ( marks.get( node.arg ) ?? findFirstMarkRange( node.arg, marks ) )
+                : undefined;
+            const argHasTraces = subtreeHasTracePoints( node.arg, marks );
 
             let valObj: CEKValueObj | undefined;
             let disTerm: UPLCTerm | undefined;
-            if( canCloseWithTopValues( node.arg, 0, topValues ) )
+            if( !argHasTraces && canCloseWithTopValues( node.arg, 0, topValues ) )
             {
                 const closedArg = topValues.length === 0
                     ? node.arg
@@ -683,27 +809,33 @@ export function foldClosedConstantsAndReturnRoot(
                     if( isPureConstantValue( evaluated.value ) && !( node.arg instanceof UPLCConst ) )
                     {
                         const replacement = pickFoldedReplacement( node.arg, 0, evaluated );
-                        if( replacement ) node.arg = replacement;
+                        if( replacement )
+                        {
+                            copyMarkToReplacement( node.arg, replacement, marks, argMark );
+                            node.arg = replacement;
+                        }
                     }
                 }
             }
 
             topValues.push( valObj );
             dischargedTop.push( disTerm );
+            topMarks.push( argMark );
             lam.body = walkTopSpine( lam.body );
             topValues.pop();
             dischargedTop.pop();
+            topMarks.pop();
 
-            if( valObj !== undefined )
+            if( valObj !== undefined && !argHasTraces )
             {
                 const uses = countDbnUses( lam.body, 0 );
                 if( uses === 0 )
                 {
-                    return shiftFreeVars( lam.body, -1, 1 );
+                    return shiftFreeVars( lam.body, -1, 1, marks );
                 }
                 if( uses === 1 && node.arg instanceof UPLCConst )
                 {
-                    return replaceVarZeroWithConstAndUnshift( lam.body, node.arg, 0 );
+                    return replaceVarZeroWithConstAndUnshift( lam.body, node.arg, 0, marks, argMark );
                 }
             }
             return node;
@@ -732,13 +864,17 @@ export function foldClosedConstantsAndReturnRoot(
             }
             if( nLams === constr.terms.length && nLams > 0 )
             {
-                const evals: Array<{ val: CEKValueObj | undefined; dis: UPLCTerm | undefined }> = [];
+                const evals: Array<{ val: CEKValueObj | undefined; dis: UPLCTerm | undefined; mark: UplcMark | undefined; hasTraces: boolean }> = [];
                 for( let i = 0; i < constr.terms.length; i++ )
                 {
                     constr.terms[i] = extraByteBudget > 0 ? walkTopSpine( constr.terms[i] ) : foldBottomUp( constr.terms[i], 0 );
+                    const argMark = marks !== undefined
+                        ? ( marks.get( constr.terms[i] ) ?? findFirstMarkRange( constr.terms[i], marks ) )
+                        : undefined;
+                    const argHasTraces = subtreeHasTracePoints( constr.terms[i], marks );
                     let valObj: CEKValueObj | undefined;
                     let disTerm: UPLCTerm | undefined;
-                    if( canCloseWithTopValues( constr.terms[i], 0, topValues ) )
+                    if( !argHasTraces && canCloseWithTopValues( constr.terms[i], 0, topValues ) )
                     {
                         const closedArg = topValues.length === 0
                             ? constr.terms[i]
@@ -751,17 +887,22 @@ export function foldClosedConstantsAndReturnRoot(
                             if( isPureConstantValue( evaluated.value ) && !( constr.terms[i] instanceof UPLCConst ) )
                             {
                                 const replacement = pickFoldedReplacement( constr.terms[i], 0, evaluated );
-                                if( replacement ) constr.terms[i] = replacement;
+                                if( replacement )
+                                {
+                                    copyMarkToReplacement( constr.terms[i], replacement, marks, argMark );
+                                    constr.terms[i] = replacement;
+                                }
                             }
                         }
                     }
-                    evals.push({ val: valObj, dis: disTerm });
+                    evals.push({ val: valObj, dis: disTerm, mark: argMark, hasTraces: argHasTraces });
                 }
 
                 for( const e of evals )
                 {
                     topValues.push( e.val );
                     dischargedTop.push( e.dis );
+                    topMarks.push( e.mark );
                 }
                 let deepestLam = node.continuations[0] as Lambda;
                 for( let i = 1; i < nLams; i++ ) deepestLam = deepestLam.body as Lambda;
@@ -770,6 +911,7 @@ export function foldClosedConstantsAndReturnRoot(
                 {
                     topValues.pop();
                     dischargedTop.pop();
+                    topMarks.pop();
                 }
 
                 // Prune any pure closed fields that became dead after folding/sharing
@@ -782,7 +924,7 @@ export function foldClosedConstantsAndReturnRoot(
                 for( let i = 0; i < nLams; i++ )
                 {
                     const dbn = nLams - 1 - i;
-                    if( evals[i].val !== undefined && countDbnUses( body, dbn ) === 0 )
+                    if( evals[i].val !== undefined && !evals[i].hasTraces && countDbnUses( body, dbn ) === 0 )
                     {
                         alive[i] = false;
                         deadCount++;
@@ -803,7 +945,7 @@ export function foldClosedConstantsAndReturnRoot(
                         else
                         {
                             // Slot `i` sits at dbn = liveBelow (0 uses); unshift all dbn > liveBelow by -1
-                            body = shiftFreeVars( body, -1, liveBelow + 1 );
+                            body = shiftFreeVars( body, -1, liveBelow + 1, marks );
                         }
                     }
                     if( keptTerms.length === 0 ) return body;
@@ -814,7 +956,7 @@ export function foldClosedConstantsAndReturnRoot(
                             new Lambda(
                                 new Application(
                                     new Lambda( body ),
-                                    shiftFreeVars( keptTerms[1], 1, 0 )
+                                    shiftFreeVars( keptTerms[1], 1, 0, marks )
                                 )
                             ),
                             keptTerms[0]
@@ -840,6 +982,7 @@ export function foldClosedConstantsAndReturnRoot(
                 node.continuations[i] = walkTopSpine( node.continuations[i] );
                 topValues.length = savedLen;
                 dischargedTop.length = savedLen;
+                topMarks.length = savedLen;
             }
             return node;
         }

@@ -16,12 +16,19 @@ import { DataConstr, DataI, DataB, DataMap, DataList, DataPair, Data } from "@ha
 // script contains ONE shared binding, and contracts that never mention it
 // don't pay for it at all.
 
-async function compileIt( src: string ): Promise<Uint8Array> {
+async function compileIt( src: string, foldClosedConstants?: boolean ): Promise<Uint8Array> {
     const ioApi = createMemoryCompilerIoApi({
         sources: new Map([ [ "main.pebble", fromUtf8( src ) ] ]),
         useConsoleAsOutput: true,
     });
-    const c = new Compiler( ioApi, { ...testOptions, compilerVersion: COMPILER_VERSION } );
+    const opts = foldClosedConstants === undefined
+        ? { ...testOptions, compilerVersion: COMPILER_VERSION }
+        : {
+            ...testOptions,
+            uplcOptimizations: { ...testOptions.uplcOptimizations, foldClosedConstants },
+            compilerVersion: COMPILER_VERSION,
+        };
+    const c = new Compiler( ioApi, opts );
     await c.compile({ entry: "main.pebble", root: "/" });
     const d = c.diagnostics.map( x => x.toString() ).filter( s => s.startsWith("ERROR") );
     if( d.length ) throw new Error( d[0] );
@@ -80,9 +87,11 @@ describe("std.value.zero", () => {
     });
 
     test("compiles to a runtime-built empty map converted to a Value", async () => {
+        // Inspect the raw IR lowering with compile-time constant folding disabled
+        // (with `foldClosedConstants: true`, `valueData(std.value.zero)` folds to `Map []`).
         const flat = await compileIt( contract(`
         assert std.value.zero.lovelaces() == 0;
-`) );
+`), false );
         const uplc = showUPLC( parseUPLC( flat ).body );
         // nil list of pairs -> mapData -> unValueData
         expect( uplc ).toContain( "mkNilPairData" );
@@ -98,7 +107,7 @@ describe("std.value.zero", () => {
         assert b.lovelaces() == 0;
         assert std.value.zero.lovelaces() == 0;
         assert std.value.zero.amountOf( policy, "TOK" ) == 0;
-`) );
+`), false );
         const uplc = showUPLC( parseUPLC( flat ).body );
         // the construction appears exactly once however many times it is used
         expect( uplc.split( "mkNilPairData" ).length - 1 ).toBe( 1 );

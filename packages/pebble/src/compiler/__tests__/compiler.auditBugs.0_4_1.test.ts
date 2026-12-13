@@ -404,7 +404,7 @@ describe("BUG 40 — higher-order function declarations", () => {
 
     test("compute-once: an expensive captured const in a HOF lambda is evaluated once", async () => {
         const uplc = await compileFn("main",
-            `function ap( f: (a: int) => int, x: int ): int { return f( x ); }\nexport function main( n: int ): int { const h = std.builtins.lengthOfByteString( std.crypto.sha2_256( #cafe ) ); return ap( y => y + h, n ); }`);
+            `function ap( f: (a: int) => int, x: int ): int { return f( x ); }\nexport function main( n: int ): int { const h = std.builtins.lengthOfByteString( std.crypto.sha2_256( std.builtins.integerToByteString( false, 8, n ) ) ); return ap( y => y + h, n ); }`);
         expect( showUPLC( uplc ).split("sha2_256").length - 1 ).toBe( 1 );
     });
 });

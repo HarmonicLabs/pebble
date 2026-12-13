@@ -512,6 +512,7 @@ export function compileIRToUPLC(
     {
         uplc = foldClosedConstantsAndReturnRoot( uplc, {
             extraByteBudget: options.uplcOptimizations.foldClosedConstantsExtraByteBudget,
+            marks,
         });
     }
 

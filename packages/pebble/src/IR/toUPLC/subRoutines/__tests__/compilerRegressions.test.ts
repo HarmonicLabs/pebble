@@ -38,12 +38,14 @@ function hasCaseConstrBuiltin( root: IRTerm ): boolean
 
 describe("Pebble compiler regressions (Bugs #6, #7, #11, and opt-in UPLC flags)", () => {
 
-    test("opt-in aggressive UPLC optimization flags default to false in production and debug presets", () => {
-        expect( productionUplcOptimizations.foldClosedConstants ).toBe( false );
+    test("UPLC optimization preset defaults (foldClosedConstants enabled with 4 KiB budget; aggressive layout/cold-factor opt-in)", () => {
+        expect( productionUplcOptimizations.foldClosedConstants ).toBe( true );
+        expect( productionUplcOptimizations.foldClosedConstantsExtraByteBudget ).toBe( 4096 );
         expect( productionUplcOptimizations.factorColdBuiltinArgs ).toBe( false );
         expect( productionUplcOptimizations.optimizeBindingLayout ).toBe( false );
 
         expect( debugUplcOptimizations.foldClosedConstants ).toBe( false );
+        expect( debugUplcOptimizations.foldClosedConstantsExtraByteBudget ).toBe( 0 );
         expect( debugUplcOptimizations.factorColdBuiltinArgs ).toBe( false );
         expect( debugUplcOptimizations.optimizeBindingLayout ).toBe( false );
     });

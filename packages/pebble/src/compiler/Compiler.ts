@@ -432,7 +432,13 @@ export class Compiler
         }
         astCompiler.program.contractTirFuncName = desc.tirFuncName;
 
-        const compiled = this._compileBackend( cfg, astCompiler.program, true );
+        // Unit tests (`!isProperty`) have zero runtime parameters, so their entire body is
+        // closed; disable `foldClosedConstants` so the profiler executes and measures the
+        // test body instead of collapsing it to `(delay (con unit ()))` at compile time.
+        const compileCfg: CompilerOptions = isProperty
+            ? cfg
+            : { ...cfg, uplcOptimizations: { ...cfg.uplcOptimizations, foldClosedConstants: false } };
+        const compiled = this._compileBackend( compileCfg, astCompiler.program, true );
         const uplcProgram = parseUPLC( compiled.bytes );
         const body = uplcProgram.body;
         const debugTable = compiled.debugTable!();
@@ -705,9 +711,15 @@ export class Compiler
         }
         astCompiler.program.contractTirFuncName = desc.tirFuncName;
 
+        // Unit tests (`!isProperty`) have zero runtime parameters, so their entire body is
+        // closed; disable `foldClosedConstants` so unit tests actually execute at test/debug
+        // time instead of collapsing to `(delay (con unit ()))` during compilation.
+        const compileCfg: CompilerOptions = isProperty
+            ? cfg
+            : { ...cfg, uplcOptimizations: { ...cfg.uplcOptimizations, foldClosedConstants: false } };
         let compiled: CompiledProgram;
         try {
-            compiled = this._compileBackend( cfg, astCompiler.program, capture !== undefined );
+            compiled = this._compileBackend( compileCfg, astCompiler.program, capture !== undefined );
         } catch ( err ) {
             return _failedTestResult(
                 desc,

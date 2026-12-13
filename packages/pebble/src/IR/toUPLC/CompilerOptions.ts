@@ -23,14 +23,15 @@ export interface CompilerUplcOptimizations {
     removeForceDelay: boolean;
     /**
      * Fold closed UPLC redexes at compile time when their evaluated constant
-     * is smaller or equal in flat bit-length (`default: false`).
+     * fits within the allowed flat bit-length budget (`default: true`).
      **/
     foldClosedConstants?: boolean;
     /**
      * Extra flat byte budget allowed when `foldClosedConstants` replaces a
-     * closed expression with its evaluated constant literal (`default: 0`,
-     * never grow script size; set to `Infinity` to precompute all closed
-     * constants for minimum CPU/MEM regardless of script size).
+     * closed expression with its evaluated constant literal (`default: 4096`,
+     * 4 KiB = 25% of the 16 KiB mainnet tx limit; set to `0` to never grow
+     * script size, or `Infinity` to precompute all closed constants for
+     * minimum CPU/MEM regardless of script size).
      **/
     foldClosedConstantsExtraByteBudget?: number;
     /**
@@ -51,8 +52,8 @@ export const productionUplcOptimizations: CompilerUplcOptimizations = Object.fre
     inlineSingleUse: true,
     simplifyWrappedPartialFuncApps: true,
     removeForceDelay: true,
-    foldClosedConstants: false,
-    foldClosedConstantsExtraByteBudget: 0,
+    foldClosedConstants: true,
+    foldClosedConstantsExtraByteBudget: 4096,
     factorColdBuiltinArgs: false,
     optimizeBindingLayout: false
 });
