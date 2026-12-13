@@ -35,6 +35,7 @@ import * as TirSopOptToBoolExpr from "./TirSopOptToBoolExpr";
 import * as TirTernaryExpr from "./TirTernaryExpr";
 import * as TirToDataExpr from "./TirToDataExpr";
 import * as TirTraceExpr from "./TirTraceExpr";
+import * as TirVoidSeqExpr from "./TirVoidSeqExpr";
 import * as TirTraceIfFalseExpr from "./TirTraceIfFalseExpr";
 import * as TirTypeConversionExpr from "./TirTypeConversionExpr";
 import * as TirVariableAccessExpr from "./TirVariableAccessExpr";
@@ -78,6 +79,7 @@ export const tirExpressionModules: readonly Readonly<Record<string, unknown>>[] 
     TirTernaryExpr,
     TirToDataExpr,
     TirTraceExpr,
+    TirVoidSeqExpr,
     TirTraceIfFalseExpr,
     TirTypeConversionExpr,
     TirVariableAccessExpr,

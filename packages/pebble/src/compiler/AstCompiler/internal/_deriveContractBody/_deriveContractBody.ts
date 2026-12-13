@@ -54,6 +54,7 @@ import { MatchStmtCase, MatchStmt, MatchStmtElseCase } from "../../../../ast/nod
 import { BodyStmt } from "../../../../ast/nodes/statements/PebbleStmt";
 import { ReturnStmt } from "../../../../ast/nodes/statements/ReturnStmt";
 import { TraceStmt } from "../../../../ast/nodes/statements/TraceStmt";
+import { VoidStmt } from "../../../../ast/nodes/statements/VoidStmt";
 import { UsingAliasStmt, UsingStmt } from "../../../../ast/nodes/statements/UsingStmt";
 import { VarStmt } from "../../../../ast/nodes/statements/VarStmt";
 import { WhileStmt } from "../../../../ast/nodes/statements/WhileStmt";
@@ -1294,6 +1295,18 @@ function _getMatchedRedeemerBlockStatements(
         }
 
         if( stmt instanceof TraceStmt ) {
+            const newExpr = _exprReplaceParamsAndAssertNoLitContext(
+                compiler,
+                stmt.expr,
+                paramsInternalNamesMap,
+                renamedVariables
+            );
+            if( !newExpr ) return undefined;
+            stmt.expr = newExpr;
+            continue;
+        }
+
+        if( stmt instanceof VoidStmt ) {
             const newExpr = _exprReplaceParamsAndAssertNoLitContext(
                 compiler,
                 stmt.expr,

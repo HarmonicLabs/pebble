@@ -172,6 +172,9 @@ export class TypedProgram extends DiagnosticEmitter
     /** main */
     public contractTirFuncName: string = "";
 
+    /** TIR names of all functions exported by any module (`export function ...`) */
+    readonly exportedFunctions: Set<string> = new Set();
+
     /**
      * built by `check()`, for editors: a file or statement with an error is left out and the
      * rest is still compiled, so that it is typed while the text is incomplete. Such a program

@@ -1263,6 +1263,7 @@ export class AstCompiler extends DiagnosticEmitter
                     astFuncName,
                     tirFuncName
                 );
+                this.program.exportedFunctions.add( tirFuncName );
             }
         }
 
@@ -1391,6 +1392,7 @@ export class AstCompiler extends DiagnosticEmitter
                 astFuncName
             );
             srcExports.functions.set( astFuncName, tirFuncName );
+            this.program.exportedFunctions.add( tirFuncName );
             srcExports.defineValue({
                 name: tirFuncName,
                 type: placeholderFuncType,

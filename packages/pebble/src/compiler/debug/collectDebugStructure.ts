@@ -19,6 +19,7 @@ import { TirToDataExpr } from "../tir/expressions/TirToDataExpr";
 import { TirAssertAndContinueExpr } from "../tir/expressions/TirAssertAndContinueExpr";
 import { TirTraceIfFalseExpr } from "../tir/expressions/TirTraceIfFalseExpr";
 import { TirTraceExpr } from "../tir/expressions/TirTraceExpr";
+import { TirVoidSeqExpr } from "../tir/expressions/TirVoidSeqExpr";
 import { isTirBinaryExpr } from "../tir/expressions/binary/TirBinaryExpr";
 import { isTirUnaryPrefixExpr } from "../tir/expressions/unary/TirUnaryPrefixExpr";
 import { TirLitNamedObjExpr } from "../tir/expressions/litteral/TirLitNamedObjExpr";
@@ -33,6 +34,7 @@ import { TirWhileStmt } from "../tir/statements/TirWhileStmt";
 import { TirMatchStmt } from "../tir/statements/TirMatchStmt";
 import { TirAssignmentStmt } from "../tir/statements/TirAssignmentStmt";
 import { TirTraceStmt } from "../tir/statements/TirTraceStmt";
+import { TirVoidStmt } from "../tir/statements/TirVoidStmt";
 import { TirFailStmt } from "../tir/statements/TirFailStmt";
 import { TirBreakStmt } from "../tir/statements/TirBreakStmt";
 import { TirContinueStmt } from "../tir/statements/TirContinueStmt";
@@ -407,6 +409,10 @@ class StructureWalker
         {
             this.walkExpr( stmt.expr, fn, scope );
         }
+        else if( stmt instanceof TirVoidStmt )
+        {
+            this.walkExpr( stmt.expr, fn, scope );
+        }
         return d;
     }
 
@@ -489,6 +495,11 @@ class StructureWalker
             this.walkExpr( ( expr as any ).traceMsg, fn, scope );
             this.walkExpr( ( expr as any ).continuation, fn, scope );
         }
+        else if( expr instanceof TirVoidSeqExpr )
+        {
+            this.walkExpr( expr.effectExpr, fn, scope );
+            this.walkExpr( expr.continuation, fn, scope );
+        }
         else if( isTirBinaryExpr( expr ) )
         {
             this.walkExpr( ( expr as any ).left, fn, scope );
@@ -513,6 +524,7 @@ function kindOf( stmt: TirStmt ): DebugStmtKind
     if( stmt instanceof TirReturnStmt ) return "return";
     if( stmt instanceof TirFailStmt ) return "fail";
     if( stmt instanceof TirTraceStmt ) return "trace";
+    if( stmt instanceof TirVoidStmt ) return "void";
     if( stmt instanceof TirForStmt ) return "for";
     if( stmt instanceof TirForOfStmt ) return "forOf";
     if( stmt instanceof TirWhileStmt ) return "while";

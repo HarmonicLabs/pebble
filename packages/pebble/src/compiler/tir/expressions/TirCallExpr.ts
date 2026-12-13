@@ -13,7 +13,7 @@ export class TirCallExpr implements ITirExpr
     constructor(
         public func: TirExpr,
         readonly args: TirExpr[],
-        readonly type: TirType,
+        public type: TirType,
         readonly range: SourceRange
     ) {}
 

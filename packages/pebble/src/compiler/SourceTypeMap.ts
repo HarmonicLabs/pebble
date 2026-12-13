@@ -32,6 +32,7 @@ import { TirWhileStmt } from "./tir/statements/TirWhileStmt";
 import { TirMatchStmt } from "./tir/statements/TirMatchStmt";
 import { TirAssignmentStmt } from "./tir/statements/TirAssignmentStmt";
 import { TirTraceStmt } from "./tir/statements/TirTraceStmt";
+import { TirVoidStmt } from "./tir/statements/TirVoidStmt";
 import { TirSimpleVarDecl } from "./tir/statements/TirVarDecl/TirSimpleVarDecl";
 import { TirNamedDeconstructVarDecl } from "./tir/statements/TirVarDecl/TirNamedDeconstructVarDecl";
 import { TirSingleDeconstructVarDecl } from "./tir/statements/TirVarDecl/TirSingleDeconstructVarDecl";
@@ -51,6 +52,7 @@ import { TirToDataExpr } from "./tir/expressions/TirToDataExpr";
 import { TirAssertAndContinueExpr } from "./tir/expressions/TirAssertAndContinueExpr";
 import { TirTraceIfFalseExpr } from "./tir/expressions/TirTraceIfFalseExpr";
 import { TirTraceExpr } from "./tir/expressions/TirTraceExpr";
+import { TirVoidSeqExpr } from "./tir/expressions/TirVoidSeqExpr";
 import { isTirBinaryExpr } from "./tir/expressions/binary/TirBinaryExpr";
 import { isTirUnaryPrefixExpr } from "./tir/expressions/unary/TirUnaryPrefixExpr";
 import { isTirLitteralExpr } from "./tir/expressions/litteral/TirLitteralExpr";
@@ -445,6 +447,11 @@ export class SourceTypeMap
             this.walkExpr( (expr as any).traceMsg );
             this.walkExpr( (expr as any).continuation );
         }
+        else if( expr instanceof TirVoidSeqExpr )
+        {
+            this.walkExpr( expr.effectExpr );
+            this.walkExpr( expr.continuation );
+        }
         else if( isTirBinaryExpr( expr ) )
         {
             this.walkExpr( (expr as any).left );
@@ -514,6 +521,10 @@ export class SourceTypeMap
             this.walkExpr( stmt.assignedExpr );
         }
         else if( stmt instanceof TirTraceStmt )
+        {
+            this.walkExpr( stmt.expr );
+        }
+        else if( stmt instanceof TirVoidStmt )
         {
             this.walkExpr( stmt.expr );
         }

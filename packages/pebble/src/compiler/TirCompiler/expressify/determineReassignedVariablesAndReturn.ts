@@ -13,6 +13,8 @@ import { TirBreakStmt } from "../../tir/statements/TirBreakStmt";
 import { TirContinueStmt } from "../../tir/statements/TirContinueStmt";
 import { TirFailStmt } from "../../tir/statements/TirFailStmt";
 import { TirTraceStmt } from "../../tir/statements/TirTraceStmt";
+import { TirVoidStmt } from "../../tir/statements/TirVoidStmt";
+import { TirFailExpr } from "../../tir/expressions/TirFailExpr";
 import { TirForOfStmt } from "../../tir/statements/TirForOfStmt";
 import { TirForStmt } from "../../tir/statements/TirForStmt";
 import { TirIfStmt } from "../../tir/statements/TirIfStmt";
@@ -114,6 +116,7 @@ export function determineReassignedVariablesAndReturn(
         if(
             stmt instanceof TirFailStmt
             || stmt instanceof TirTraceStmt
+            || stmt instanceof TirVoidStmt
             || isTirVarDecl( stmt )
             || stmt instanceof TirBreakStmt
             || stmt instanceof TirContinueStmt
@@ -195,6 +198,7 @@ export function determineReassignedVariablesAndFlowInfos(
         if(
             stmt instanceof TirFailStmt
             || stmt instanceof TirTraceStmt
+            || stmt instanceof TirVoidStmt
             || isTirVarDecl( stmt )
             || stmt instanceof TirAssertStmt
         ) continue;
@@ -308,6 +312,11 @@ export function definitelyFails( stmt: TirStmt | TirBlockStmt ): boolean
             || stmt instanceof TirWhileStmt
         ) {
             stack.push( stmt.body );
+            continue;
+        }
+        if( stmt instanceof TirVoidStmt )
+        {
+            if( stmt.expr instanceof TirFailExpr ) return true;
             continue;
         }
         if(

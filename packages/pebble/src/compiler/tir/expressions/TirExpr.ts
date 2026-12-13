@@ -19,6 +19,7 @@ import { TirToDataExpr } from "./TirToDataExpr";
 import { TirAssertAndContinueExpr } from "./TirAssertAndContinueExpr";
 import { TirTraceIfFalseExpr } from "./TirTraceIfFalseExpr";
 import { TirTraceExpr } from "./TirTraceExpr";
+import { TirVoidSeqExpr } from "./TirVoidSeqExpr";
 import { TirNativeFunc } from "./TirNativeFunc";
 import { TirInlineClosedIR } from "./TirInlineClosedIR";
 import { TirIsExpr } from "./TirIsExpr";
@@ -47,6 +48,7 @@ export type TirExpr
     | TirAssertAndContinueExpr
     | TirTraceIfFalseExpr
     | TirTraceExpr
+    | TirVoidSeqExpr
     | TirShowExpr
     | TirInlineClosedIR
     )
@@ -78,6 +80,7 @@ export function isTirExpr( thing: any ): thing is TirExpr
         || thing instanceof TirAssertAndContinueExpr
         || thing instanceof TirTraceIfFalseExpr
         || thing instanceof TirTraceExpr
+        || thing instanceof TirVoidSeqExpr
         || thing instanceof TirShowExpr
         || thing instanceof TirInlineClosedIR
     );

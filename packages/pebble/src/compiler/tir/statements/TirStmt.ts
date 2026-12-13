@@ -6,6 +6,7 @@ import { TirBreakStmt } from "./TirBreakStmt";
 import { TirContinueStmt } from "./TirContinueStmt";
 import { TirFailStmt } from "./TirFailStmt";
 import { TirTraceStmt } from "./TirTraceStmt";
+import { TirVoidStmt } from "./TirVoidStmt";
 import { TirForOfStmt } from "./TirForOfStmt";
 import { TirForStmt } from "./TirForStmt";
 import { TirIfStmt } from "./TirIfStmt";
@@ -61,6 +62,7 @@ export type TirStmt
     | TirFailStmt
     | TirAssertStmt
     | TirTraceStmt
+    | TirVoidStmt
     | TirMatchStmt
     | TirAssignmentStmt
     // | TirExprStmt
@@ -81,6 +83,7 @@ export function isTirStmt( thing: any ): thing is TirStmt
         || thing instanceof TirFailStmt
         || thing instanceof TirAssertStmt
         || thing instanceof TirTraceStmt
+        || thing instanceof TirVoidStmt
         || thing instanceof TirMatchStmt
         || thing instanceof TirAssignmentStmt
         // || thing instanceof TirExprStmt

@@ -51,6 +51,7 @@ import { FuncDecl } from "../ast/nodes/statements/declarations/FuncDecl";
 import { CharCode } from "../utils/CharCode";
 import { FailStmt } from "../ast/nodes/statements/FailStmt";
 import { TraceStmt } from "../ast/nodes/statements/TraceStmt";
+import { VoidStmt } from "../ast/nodes/statements/VoidStmt";
 import { AssertStmt } from "../ast/nodes/statements/AssertStmt";
 import { TestStmt } from "../ast/nodes/statements/TestStmt";
 import { TestParam } from "../ast/nodes/statements/TestParam";
@@ -3869,11 +3870,7 @@ export class Parser extends DiagnosticEmitter
             //     break;
             // }
             case Token.Void: {
-                this.error(
-                    DiagnosticCode.Not_implemented_0,
-                    tn.range(), "void statements"
-                )
-                // statement = this.parseVoidStatement();
+                statement = this.parseVoidStatement();
                 break;
             }
             case Token.While: {
@@ -4625,6 +4622,24 @@ export class Parser extends DiagnosticEmitter
         // the `;` that ends it (see the assignment in `parseStatement`): `when 0: trace "zero";`
         tn.skip( Token.Semicolon ); // if any
         return new TraceStmt( expr, range );
+    }
+
+    parseVoidStatement(): VoidStmt | undefined
+    {
+        const tn = this.tn;
+        const startPos = tn.tokenPos;
+        // at 'void': Expression ';'?
+
+        const expr = this.parseExpr();
+        if( !expr )
+        return this.error(
+            DiagnosticCode.Expression_expected,
+            tn.range()
+        );
+
+        const range = tn.range( startPos, tn.pos );
+        tn.skip( Token.Semicolon ); // if any
+        return new VoidStmt( expr, range );
     }
 
     /**

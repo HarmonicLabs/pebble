@@ -36,6 +36,7 @@ import { TirTernaryExpr } from "../../tir/expressions/TirTernaryExpr";
 import { TirToDataExpr } from "../../tir/expressions/TirToDataExpr";
 import { TirTraceIfFalseExpr } from "../../tir/expressions/TirTraceIfFalseExpr";
 import { TirTraceExpr } from "../../tir/expressions/TirTraceExpr";
+import { TirVoidSeqExpr } from "../../tir/expressions/TirVoidSeqExpr";
 import { TirShowExpr } from "../../tir/expressions/TirShowExpr";
 import { TirTypeConversionExpr } from "../../tir/expressions/TirTypeConversionExpr";
 import { TirVariableAccessExpr } from "../../tir/expressions/TirVariableAccessExpr";
@@ -313,6 +314,14 @@ export function expressifyVars(
         return expr;
     }
 
+    if( expr instanceof TirVoidSeqExpr ) {
+        const modifiedEffectExpr = expressifyVars( ctx, expr.effectExpr );
+        const modifiedContinuation = expressifyVars( ctx, expr.continuation );
+        expr.effectExpr = modifiedEffectExpr;
+        expr.continuation = modifiedContinuation;
+        return expr;
+    }
+
     if( expr instanceof TirInlineClosedIR ) return expr;
 
     if( expr instanceof TirShowExpr ) {
@@ -366,6 +375,7 @@ function expressifyPropAccess(
         || expr instanceof TirAssertAndContinueExpr
         || expr instanceof TirTraceIfFalseExpr
         || expr instanceof TirTraceExpr
+        || expr instanceof TirVoidSeqExpr
         || expr instanceof TirInlineClosedIR
         || expr instanceof TirShowExpr // result is bytes, properties already handled via .show() returning bytes_t
     ) throw new Error( "Invalid property access expression" );

@@ -42,6 +42,7 @@ import { TirFailStmt } from "../../tir/statements/TirFailStmt";
 import { TirReturnStmt } from "../../tir/statements/TirReturnStmt";
 import { TirStmt } from "../../tir/statements/TirStmt";
 import { TirTraceStmt } from "../../tir/statements/TirTraceStmt";
+import { TirVoidStmt } from "../../tir/statements/TirVoidStmt";
 import { TirSimpleVarDecl } from "../../tir/statements/TirVarDecl/TirSimpleVarDecl";
 import { TirNamedDeconstructVarDecl } from "../../tir/statements/TirVarDecl/TirNamedDeconstructVarDecl";
 import { TirSopOptT } from "../../tir/types/TirNativeType/native/Optional/sop";
@@ -95,6 +96,11 @@ export function loopResultIsForced( stmts: readonly TirStmt[], varName: string, 
             continue;
         }
         if( stmt instanceof TirTraceStmt ) continue;
+        if( stmt instanceof TirVoidStmt )
+        {
+            if( !exprCannotFail( stmt.expr, program ) && reads( stmt.expr ) ) return true;
+            continue;
+        }
         if( stmt instanceof TirBlockStmt )
         {
             queue.unshift( ...stmt.stmts );
@@ -198,6 +204,15 @@ function everyWayReads( queue: TirStmt[], forcing: Set<string>, program: TypedPr
             return ways.every( way => everyWayReads( [ ...way, ...queue ], new Set( forcing ), program, rules ) );
         }
         if( stmt instanceof TirTraceStmt ) continue;
+        if( stmt instanceof TirVoidStmt )
+        {
+            if( !exprCannotFail( stmt.expr, program ) )
+            {
+                if( reads( stmt.expr ) ) return true;
+                if( holds( [ stmt.expr ] ) && holds( queue ) ) return true;
+            }
+            continue;
+        }
         if( stmt instanceof TirBlockStmt )
         {
             queue.unshift( ...stmt.stmts );
@@ -547,6 +562,7 @@ function stmtCannotFail( stmt: TirStmt, program: TypedProgram ): boolean
     if( stmt instanceof TirAssignmentStmt ) return total( stmt.assignedExpr );
     if( stmt instanceof TirIfStmt ) return total( stmt.condition ) && totalStmt( stmt.thenBranch ) && ( stmt.elseBranch === undefined || totalStmt( stmt.elseBranch ) );
     if( stmt instanceof TirTraceStmt || stmt instanceof TirBreakStmt || stmt instanceof TirContinueStmt ) return true;
+    if( stmt instanceof TirVoidStmt ) return total( stmt.expr );
     if( stmt instanceof TirForStmt ) return (
         loopEnds( stmt )
         && stmt.init.every( totalStmt )

@@ -7,6 +7,7 @@ import { isVarDecl } from "../../../../ast/nodes/statements/declarations/VarDecl
 import { EmptyStmt } from "../../../../ast/nodes/statements/EmptyStmt";
 import { FailStmt } from "../../../../ast/nodes/statements/FailStmt";
 import { TraceStmt } from "../../../../ast/nodes/statements/TraceStmt";
+import { VoidStmt } from "../../../../ast/nodes/statements/VoidStmt";
 import { ForOfStmt } from "../../../../ast/nodes/statements/ForOfStmt";
 import { ForStmt } from "../../../../ast/nodes/statements/ForStmt";
 import { IfStmt } from "../../../../ast/nodes/statements/IfStmt";
@@ -26,6 +27,7 @@ import { _compileBreakStmt } from "./_compileBreakStmt";
 import { _compileContinueStmt } from "./_compileContinueStmt";
 import { _compileFailStmt } from "./_compileFailStmt";
 import { _compileTraceStmt } from "./_compileTraceStmt";
+import { _compileVoidStmt } from "./_compileVoidStmt";
 import { _compileForOfStmt } from "./_compileForOfStmt";
 import { _compileForStmt } from "./_compileForStmt";
 import { _compileIfStmt } from "./_compileIfStmt";
@@ -62,6 +64,7 @@ export function _compileStatement(
     if( stmt instanceof FailStmt ) return _compileFailStmt( ctx, stmt );
     if( stmt instanceof AssertStmt ) return _compileAssertStmt( ctx, stmt );
     if( stmt instanceof TraceStmt ) return _compileTraceStmt( ctx, stmt );
+    if( stmt instanceof VoidStmt ) return _compileVoidStmt( ctx, stmt );
     // if( stmt instanceof TestStmt ) return _compileTestStmt( ctx, stmt );
     if( stmt instanceof MatchStmt ) return _compileMatchStmt( ctx, stmt );
     if( isAssignmentStmt( stmt ) ) return _compileAssignmentStmt( ctx, stmt );

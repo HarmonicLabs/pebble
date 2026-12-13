@@ -22,6 +22,7 @@ export type DebugStmtKind
     | "return"
     | "fail"
     | "trace"
+    | "void"
     | "for"
     | "while"
     | "forOf"

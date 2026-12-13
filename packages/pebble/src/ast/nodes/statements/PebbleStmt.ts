@@ -29,6 +29,7 @@ import { InterfaceDecl } from "./declarations/InterfaceDecl";
 import { ContractDecl } from "./declarations/ContractDecl";
 import { NamespaceDecl } from "./declarations/NamespaceDecl";
 import { TraceStmt } from "./TraceStmt";
+import { VoidStmt } from "./VoidStmt";
 
 /* *
  * An expression is a piece of code
@@ -165,6 +166,7 @@ export type BodyStmt
     | FailStmt
     | AssertStmt
     | TraceStmt
+    | VoidStmt
     | MatchStmt
     | AssignmentStmt
     // | ExprStmt // function calls with native side effects (error and/or traces)
@@ -189,6 +191,7 @@ export function isBodyStmt( stmt: any ): stmt is BodyStmt
         || stmt instanceof FailStmt
         || stmt instanceof AssertStmt
         || stmt instanceof TraceStmt
+        || stmt instanceof VoidStmt
         || stmt instanceof MatchStmt
         || isAssignmentStmt( stmt )
         // || stmt instanceof ExprStmt

@@ -5,6 +5,7 @@ import { TirCaseExpr, TirCaseMatcher, TirWildcardCaseMatcher } from "../../tir/e
 import { TirExpr } from "../../tir/expressions/TirExpr";
 import { TirFailExpr } from "../../tir/expressions/TirFailExpr";
 import { TirTraceExpr } from "../../tir/expressions/TirTraceExpr";
+import { TirVoidSeqExpr } from "../../tir/expressions/TirVoidSeqExpr";
 import { TirFuncExpr } from "../../tir/expressions/TirFuncExpr";
 import { TirLettedExpr, tirExpandedWeight } from "../../tir/expressions/TirLettedExpr";
 import { TirVariableAccessExpr } from "../../tir/expressions/TirVariableAccessExpr";
@@ -15,6 +16,7 @@ import { TirBreakStmt } from "../../tir/statements/TirBreakStmt";
 import { TirContinueStmt } from "../../tir/statements/TirContinueStmt";
 import { TirFailStmt } from "../../tir/statements/TirFailStmt";
 import { TirTraceStmt } from "../../tir/statements/TirTraceStmt";
+import { TirVoidStmt } from "../../tir/statements/TirVoidStmt";
 import { TirForOfStmt } from "../../tir/statements/TirForOfStmt";
 import { TirForStmt } from "../../tir/statements/TirForStmt";
 import { TirIfStmt } from "../../tir/statements/TirIfStmt";
@@ -32,6 +34,8 @@ import { TirDataStructType, TirSoPStructType } from "../../tir/types/TirStructTy
 import { getUnaliased } from "../../tir/types/utils/getUnaliased";
 import { pairConstructorOf } from "../../tir/types/utils/pairConstructorOf";
 import { TirUnConstrDataResultT } from "../../tir/types/TirNativeType";
+import { TirVoidT } from "../../tir/types/TirNativeType/native/void";
+import { extractVoidEffects } from "./voidStmtUtils";
 import { ExpressifyCtx } from "./ExpressifyCtx";
 import { expressifyVarAssignmentStmt } from "./expressifyVarAssignmentStmt";
 import { isSingleConstrStruct } from "./isSingleConstrStruct";
@@ -609,6 +613,44 @@ export function expressifyFuncBody(
             return TirAssertAndContinueExpr.fromStmtsAndContinuation(
                 assertions,
                 new TirTraceExpr( modifiedExpr, continuation, stmt.range )
+            );
+        }
+        else if( stmt instanceof TirVoidStmt ) {
+            const modifiedExpr = expressifyVars( ctx, stmt.expr );
+            stmt.expr = modifiedExpr;
+
+            if( modifiedExpr instanceof TirFailExpr ) {
+                return TirAssertAndContinueExpr.fromStmtsAndContinuation(
+                    assertions,
+                    modifiedExpr
+                );
+            }
+
+            const continuation = expressifyFuncBody( ctx, bodyStmts, loopReplacements );
+            const effects = extractVoidEffects( modifiedExpr, ctx.program, true );
+            if( effects.length === 0 ) {
+                return TirAssertAndContinueExpr.fromStmtsAndContinuation(
+                    assertions,
+                    continuation
+                );
+            }
+
+            let res: TirExpr = continuation;
+            for( let i = effects.length - 1; i >= 0; i-- ) {
+                const eff = effects[ i ];
+                if(
+                    res instanceof TirLitVoidExpr
+                    && getUnaliased( eff.type ) instanceof TirVoidT
+                ) {
+                    res = eff;
+                }
+                else {
+                    res = new TirVoidSeqExpr( eff, res, stmt.range );
+                }
+            }
+            return TirAssertAndContinueExpr.fromStmtsAndContinuation(
+                assertions,
+                res
             );
         }
         else if( stmt instanceof TirAssertStmt ) {
@@ -1357,6 +1399,11 @@ function readBeforeBranch(
             continue;
         }
         if( stmt instanceof TirTraceStmt ) continue;
+        if( stmt instanceof TirVoidStmt )
+        {
+            if( exprReadsAnyUncond( stmt.expr, tracked ) ) return true;
+            continue;
+        }
         if( stmt instanceof TirReturnStmt ) return stmt.value !== undefined && exprReadsAnyUncond( stmt.value, tracked );
         if( stmt instanceof TirIfStmt ) return exprReadsAnyUncond( stmt.condition, tracked );
         if( stmt instanceof TirMatchStmt ) return exprReadsAnyUncond( stmt.matchExpr, tracked );

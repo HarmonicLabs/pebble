@@ -7,6 +7,7 @@ import { TypedProgram } from "../tir/program/TypedProgram";
 import { expressify } from "./expressify/expressify";
 import { ExpressifyCtx } from "./expressify/ExpressifyCtx";
 import { expressifyVars } from "./expressify/expressifyVars";
+import { optimizeVoidOnlyFunctions } from "./optimizeVoidOnlyFunctions";
 import { TirCompilerCtx } from "./TirCompilerCtx";
 
 /**
@@ -21,6 +22,12 @@ export function compileTypedProgram(
 {
     // IR nodes record the source range they come from (sourcemaps)
     installIRRangeStamping();
+
+    // Interprocedural void-only callee optimization: functions only ever called
+    // via `void f(...)` (and not exported/entrypoint/first-class) have their
+    // return values rewritten into `void` statements so demand-driven DCE can
+    // strip unobservable return-value construction while keeping all side effects.
+    optimizeVoidOnlyFunctions( tirProgram );
 
     /*
     const ctx = new TirCompilerCtx(
