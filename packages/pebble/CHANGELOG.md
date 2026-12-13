@@ -2,6 +2,20 @@
 
 All notable changes to the **pebble compiler** (`@harmoniclabs/pebble`) are documented in this file.
 
+## Unreleased
+
+### Fixes
+
+- **Evaluate struct `const`/`let` call initializers once (`PEBBLE_BUGS 97`).**
+  Built single-constructor data-struct field extractors on the declared letted variable rather than duplicating `stmt.initExpr`, and shared struct-literal field values (`ExpressifyCtx.shareStructLiteralFields`), preventing double evaluation when both a field and the struct value itself are used.
+- **Prevent wrong code in nested loops and shadowing lambdas (`PEBBLE_BUGS 92, 93`).**
+  Gave loop-function parameters distinct internal names (`ExpressifyCtx.setFuncParamFor`), renamed nested lambda/loop declarations that shadow variables of enclosing functions (`AstScope.shadowsFunctionLocal`), and avoided re-resolving carried loop arguments in `expressifyForStmt`.
+- **Support omitted `for` clauses and contextual-keyword assignments (`PEBBLE_BUGS 91, 94`).**
+  Fixed `for( ; c; )` / `for( ;; )` compilation in `_compileForStmt` and allowed assignments starting with contextual keywords (`from`, `as`, `is`, `readonly`, `state`, etc.) in `Parser`.
+- **Iterative stack-safe IR/UPLC walks for deep terms (`PEBBLE_BUGS 95, 90 in part`).**
+  Added `IR/utils/iterativeTree.ts` (`hashDescendants`, `cloneIR`, `forEachPostOrder`), worklist-based `TirLettedExpr.toIR`, cached `TirLettedExpr.deps`, iterative `ToUplcCtx.convert`, `sanifyTree`, `removeUnusedVarsAndReturnRoot`, `handleRecursiveTerms`, `replaceHoistedWithLetted`, `getSortedLettedSet`, `eliminateDataRoundTripsAndReturnRoot`, `introduceCaseForDualHeadTailAndReturnRoot`, and non-quadratic `iterTree`.
+- **Regression tests for sorted `TirWhileStmt.deps()` (`PEBBLE_BUGS 96`).**
+
 ## v0.7.1
 
 Bugfix release fixing single-branch `IRCase` coalescing soundness and stale-binder hygiene in `coalesceSingleBranchCasesAndReturnRoot`.
