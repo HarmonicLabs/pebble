@@ -119,3 +119,29 @@ describe("getApplicationTerms", () => {
         expect( app.args ).toEqual([ x, z ]);
     });
 });
+
+describe("removeUnusedVarsAndReturnRoot: impure unused arguments are preserved", () => {
+
+    test("an unused parameter whose argument can fail (unIData) is kept", () => {
+        const d = Symbol("d"), unused = Symbol("_void");
+        const root = new IRFunc(
+            [ d ],
+            new IRApp(
+                new IRFunc( [ unused ], IRConst.int( 42 ) ),
+                new IRApp( IRNative.unIData, new IRVar( d ) )
+            )
+        );
+        const out = removeUnusedVarsAndReturnRoot( root.clone() );
+        const uplc = compileIRToUPLC( out );
+
+        const { Application, UPLCConst } = require("@harmoniclabs/uplc");
+        const { CEKError } = require("@harmoniclabs/plutus-machine");
+        const { DataB, DataI } = require("@harmoniclabs/plutus-data");
+
+        const ok = Machine.eval( new Application( uplc, UPLCConst.data( new DataI( 1 ) ) ) ).result as any;
+        expect( ok?.value ).toBe( BigInt( 42 ) );
+
+        const bad = Machine.eval( new Application( uplc, UPLCConst.data( new DataB( new Uint8Array([ 1 ]) ) ) ) ).result;
+        expect( bad ).toBeInstanceOf( CEKError );
+    });
+});

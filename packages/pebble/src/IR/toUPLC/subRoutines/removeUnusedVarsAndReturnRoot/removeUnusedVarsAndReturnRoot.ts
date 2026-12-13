@@ -3,20 +3,24 @@ import { IRSelfCall } from "../../../IRNodes/IRSelfCall";
 import { IRVar } from "../../../IRNodes/IRVar";
 import { IRTerm } from "../../../IRTerm";
 import { _modifyChildFromTo } from "../../_internal/_modifyChildFromTo";
+import { collectEnvBuiltins, EnvBuiltinInfo, isEffectFree } from "../../_internal/isEffectFree";
 import { getApplicationTerms } from "../../utils/getApplicationTerms";
 import { RemoveUnusedVarsCtx } from "./RemoveUnusedVarsCtx";
 import { substituteInTracePoints } from "../../../sourceMap/irTraces";
 
 export function removeUnusedVarsAndReturnRoot( term: IRTerm ): IRTerm
 {
-    // we need to go bottom up
-    // ONLY REMOVE UNUSED VARS IF NOT UNIT
-    // (in which case we need to keep it for eventual side effects (asserts and traces))
-
-    return _removeUnusedVars( term, RemoveUnusedVarsCtx.root() );
+    // Bottom-up removal of unused lambda parameters, ONLY when the corresponding
+    // argument expression is provably effect-free (cannot error or trace).
+    const envBuiltins = collectEnvBuiltins( term );
+    return _removeUnusedVars( term, RemoveUnusedVarsCtx.root(), envBuiltins );
 }
 
-function _removeUnusedVars( term: IRTerm, ctx: RemoveUnusedVarsCtx ): IRTerm
+function _removeUnusedVars(
+    term: IRTerm,
+    ctx: RemoveUnusedVarsCtx,
+    envBuiltins: ReadonlyMap<symbol, EnvBuiltinInfo>
+): IRTerm
 {
     if( term instanceof IRVar ) {
         // increment used
@@ -33,7 +37,7 @@ function _removeUnusedVars( term: IRTerm, ctx: RemoveUnusedVarsCtx ): IRTerm
             ? ctx.newChild( term.params )
             : ctx;
         for( const c of childrens ) {
-            _removeUnusedVars( c, nextCtx );
+            _removeUnusedVars( c, nextCtx, envBuiltins );
         }
         return term;
     }
@@ -43,13 +47,13 @@ function _removeUnusedVars( term: IRTerm, ctx: RemoveUnusedVarsCtx ): IRTerm
     if(!( func instanceof IRFunc )) {
         for( const child of term.children() ) {
             // same as parent ctx
-            _removeUnusedVars( child, ctx );
+            _removeUnusedVars( child, ctx, envBuiltins );
         }
         return term;
     }
 
     const funcCtx = ctx.newChild( func.params );
-    func.body = _removeUnusedVars( func.body, funcCtx );
+    func.body = _removeUnusedVars( func.body, funcCtx, envBuiltins );
 
     const unusedVars = funcCtx.getUnusedVars();
     // if all variables are used, keep as is
@@ -57,7 +61,7 @@ function _removeUnusedVars( term: IRTerm, ctx: RemoveUnusedVarsCtx ): IRTerm
     {
         for( const funcArg of args ) {
             // arguments passed have the same context of the function called
-            _removeUnusedVars( funcArg, ctx );
+            _removeUnusedVars( funcArg, ctx, envBuiltins );
         }
         return term;
     }
@@ -73,7 +77,7 @@ function _removeUnusedVars( term: IRTerm, ctx: RemoveUnusedVarsCtx ): IRTerm
     const removedParams: symbol[] = [];
     for( let i = 0; i < nApplied; i++ ) {
         const p = originalParams[i];
-        if( unusedVars.includes( p ) ) {
+        if( unusedVars.includes( p ) && isEffectFree( args[i], envBuiltins ) ) {
             removedParams.push( p );
             // removed traces may still read it: they compute it from its argument
             substituteInTracePoints( func.body, p, args[i] );
@@ -82,6 +86,14 @@ function _removeUnusedVars( term: IRTerm, ctx: RemoveUnusedVarsCtx ): IRTerm
     }
     const extraArgs = args.slice( nApplied );
 
+    if( removedParams.length === 0 )
+    {
+        for( const funcArg of args ) {
+            _removeUnusedVars( funcArg, ctx, envBuiltins );
+        }
+        return term;
+    }
+
     // remove vars here
     filterParamsInplace( func.params, removedParams );
     // (the hash of a function says how many parameters it has)
@@ -89,11 +101,11 @@ function _removeUnusedVars( term: IRTerm, ctx: RemoveUnusedVarsCtx ): IRTerm
 
     for( const funcArg of keptArgs ) {
         // arguments passed have the same context of the function called
-        _removeUnusedVars( funcArg, ctx );
+        _removeUnusedVars( funcArg, ctx, envBuiltins );
     }
     for( const funcArg of extraArgs ) {
         // so do the arguments of the function it returns
-        _removeUnusedVars( funcArg, ctx );
+        _removeUnusedVars( funcArg, ctx, envBuiltins );
     }
 
     // all parameters removed: the body, applied to the arguments of the function it is

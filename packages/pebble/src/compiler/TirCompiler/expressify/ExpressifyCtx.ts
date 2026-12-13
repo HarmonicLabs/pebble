@@ -124,11 +124,13 @@ export class ExpressifyCtx
      * scope-eager (see `IRLettedMeta.eagerFnScope`).
      */
     underConditional: boolean = false;
+    fnScopeSym: symbol | undefined = undefined;
 
     newChild( conditional: boolean = true ): ExpressifyCtx
     {
         const child = new ExpressifyCtx( this, this.returnType, this.program );
         child.underConditional = conditional ? true : this.underConditional;
+        child.fnScopeSym = this.fnScopeSym;
         return child;
     }
 
@@ -275,7 +277,9 @@ export class ExpressifyCtx
             undefined, // _unsafeVarSym
             undefined, // _creationStack
             siteScoped,
-            !siteScoped && !this.underConditional // eagerFnScope
+            !siteScoped && !this.underConditional, // eagerFnScope
+            undefined, // _expandedWeight
+            this.fnScopeSym
         );
         this.lettedConstants.set(
             name,

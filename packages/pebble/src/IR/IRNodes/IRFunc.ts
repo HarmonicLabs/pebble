@@ -18,7 +18,10 @@ import { ToUplcCtx } from "../toUPLC/ctx/ToUplcCtx";
 import { IRRecursive } from "./IRRecursive";
 import { invalidateHashesFrom } from "./utils/invalidateHashes";
 
-export interface IRFuncMetadata extends BaseIRMetadata {}
+export interface IRFuncMetadata extends BaseIRMetadata {
+    /** Scope identity matching `IRLettedMeta.declaringScope` so partial bindings never float out of their declaring function. */
+    fnScopeSym?: symbol;
+}
 
 export class IRFunc
     implements IIRTerm, Cloneable<IRFunc>, IIRParent, ToJson

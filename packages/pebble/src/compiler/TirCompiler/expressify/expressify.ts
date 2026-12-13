@@ -74,6 +74,8 @@ export function expressify(
 ): void
 {
     const ctx = new ExpressifyCtx( parentCtx, func.returnType, program );
+    ctx.fnScopeSym = func.scopeSym;
+    if( func.isLoop ) ctx.underConditional = true;
     // a NEW user function re-anchors the stable return type (nested
     // functions inherit the parent's through the ctx chain otherwise) —
     // EXCEPT synthetic loop functions, whose bodies still belong to the
@@ -90,6 +92,7 @@ export function expressify(
             func.body.range
         )
     ];
+    func.invalidateDeps();
 }
 
 export interface LoopReplacements {

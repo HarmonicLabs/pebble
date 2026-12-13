@@ -19,7 +19,10 @@ import { Delay, UPLCTerm } from "@harmoniclabs/uplc";
 import { ToUplcCtx } from "../toUPLC/ctx/ToUplcCtx";
 import { invalidateHashesFrom } from "./utils/invalidateHashes";
 
-export interface IRDelayedMetadata extends BaseIRMetadata {}
+export interface IRDelayedMetadata extends BaseIRMetadata {
+    /** Scope identity matching `IRLettedMeta.declaringScope` so partial bindings never float out of their declaring 0-arg thunk. */
+    fnScopeSym?: symbol;
+}
 
 export class IRDelayed
     implements IIRTerm, Cloneable<IRDelayed>, IIRParent, ToJson

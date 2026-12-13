@@ -237,7 +237,6 @@ function eliminateDeadSingleBranchCases( root: IRTerm ): { root: IRTerm; changed
             if( scrutIsKnownConstr0 && !referencesAnySym( cont.body, paramSet ) )
             {
                 const body = walk( cont.body, matchedVars );
-                if( node.parent ) _modifyChildFromTo( node.parent, node, body );
                 changed = true;
                 return body;
             }
@@ -269,6 +268,7 @@ function eliminateDeadSingleBranchCases( root: IRTerm ): { root: IRTerm; changed
     }
 
     const out = walk( root, new Set<symbol>() );
+    if( out !== root ) out.parent = undefined;
     return { root: out, changed };
 }
 

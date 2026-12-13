@@ -44,6 +44,7 @@ export class TirFuncExpr
         readonly body: TirBlockStmt,
         readonly range: SourceRange,
         private readonly _isLoop: boolean = false,
+        readonly scopeSym: symbol = Symbol("fnScope"),
     ) {}
 
     /** `true` for the synthetic recursive functions loops lower into */
@@ -84,7 +85,8 @@ export class TirFuncExpr
             this.returnType.clone(),
             this.body,
             this.range.clone(),
-            this._isLoop
+            this._isLoop,
+            this.scopeSym
         );
         cloned.displayName = this.displayName;
         return cloned;
@@ -106,6 +108,11 @@ export class TirFuncExpr
     }
     
     private _deps: string[] | undefined = undefined;
+    /** Clear cached dependency list after mutating `this.body.stmts` (e.g. during `expressify`). */
+    invalidateDeps(): void
+    {
+        this._deps = undefined;
+    }
     private _defineDeps(): void
     {
         if( Array.isArray( this._deps ) ) return;
@@ -177,6 +184,7 @@ export class TirFuncExpr
         let irFunc: IRTerm = this.params.length === 0
             ? new IRDelayed( irBody )
             : new IRFunc( introuducedVars, irBody );
+        irFunc.meta.fnScopeSym = this.scopeSym;
         if( isRecursive ) irFunc = new IRRecursive( recursiveVarSym!, irFunc );
 
         return irFunc;

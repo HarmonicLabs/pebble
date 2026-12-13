@@ -252,9 +252,15 @@ export function handleLettedAndReturnRoot( term: IRTerm ): IRTerm
         // for partial values).
         const unboundedForAnchor = getUnboundedVars( letted.value );
         const anchorOf = ( ref: IRTerm ): IRTerm => {
+            const refDeclScope = !canFloatOutOfLambda ? ( ref as IRLetted ).meta?.declaringScope : undefined;
             let t: IRTerm | undefined = ref.parent as IRTerm | undefined;
             while( t )
             {
+                if(
+                    refDeclScope !== undefined
+                    && ( t instanceof IRFunc || t instanceof IRDelayed )
+                    && t.meta.fnScopeSym === refDeclScope
+                ) return t;
                 if(
                     ( t instanceof IRFunc || t instanceof IRRecursive )
                     && t.params.some( p => unboundedForAnchor.has( p ) )
@@ -294,6 +300,7 @@ export function handleLettedAndReturnRoot( term: IRTerm ): IRTerm
 
         const sameLettedRefs = findDirectLettedByHash( maxScope, lettedHash )
         .filter( ref => anchorOf( ref as IRTerm ) === myAnchor );
+        const allEagerFnScope = sameLettedRefs.length > 0 && sameLettedRefs.every( r => r.meta.eagerFnScope === true );
 
         // console.log("sameLettedRefs", sameLettedRefs.length );
 
@@ -495,7 +502,7 @@ export function handleLettedAndReturnRoot( term: IRTerm ): IRTerm
                 // already-eagerFnScope-aware single-ref path, was at
                 // parity). They fall through to the general placement path,
                 // whose float rescue may ignore dispatch debt for them.
-                && letted.meta.eagerFnScope !== true
+                && !allEagerFnScope
                 // NON-CLOSED values need the per-branch duplication:
                 // evaluating them outside their branch is the actual
                 // miscompilation (field extractors crash on foreign arms).
@@ -678,7 +685,7 @@ export function handleLettedAndReturnRoot( term: IRTerm ): IRTerm
                 // is faithful — bind above the recursion instead. When no
                 // single binder covers every ref but all paths are
                 // dispatch-debt-free, bind AT the branch root below.
-                const dec = outermostFloatTargetBetween( branchTerm, sameLettedRefs, getUnboundedVars( letted.value ), letted.meta.eagerFnScope === true );
+                const dec = outermostFloatTargetBetween( branchTerm, sameLettedRefs, getUnboundedVars( letted.value ), allEagerFnScope );
                 if( dec !== undefined && "above" in dec && bindAboveNode( letted, dec.above, sameLettedRefs ) )
                 { process.env.PEBBLE_DBG_ALL && console.error( "[pop]   -> branch-root float-above" ); continue; }
                 if( !( dec !== undefined && "atPlacement" in dec && letted.meta.siteScoped !== true ) )
@@ -744,7 +751,7 @@ export function handleLettedAndReturnRoot( term: IRTerm ): IRTerm
             // per element) — search the whole anchor span for the outermost
             // binder eligible under the dispatch-debt automaton and bind
             // there instead.
-            const floatDec = outermostFloatTargetBetween( maxScope, sameLettedRefs, getUnboundedVars( letted.value ), letted.meta.eagerFnScope === true );
+            const floatDec = outermostFloatTargetBetween( maxScope, sameLettedRefs, getUnboundedVars( letted.value ), allEagerFnScope );
             if( floatDec !== undefined && "above" in floatDec && bindAboveNode( letted, floatDec.above, sameLettedRefs ) )
             {
                 if( process.env.PEBBLE_DBG_ALL ) console.error( "[pop]   -> pre-bind float-above" );
@@ -774,7 +781,7 @@ export function handleLettedAndReturnRoot( term: IRTerm ): IRTerm
             { process.env.PEBBLE_DBG_ALL && console.error( "[pop]   -> lca above-recursive" ); continue; }
             const dec = parentNode instanceof IRRecursive
                 ? undefined
-                : outermostFloatTargetBetween( parentNodeDirectChild, sameLettedRefs, getUnboundedVars( letted.value ), letted.meta.eagerFnScope === true );
+                : outermostFloatTargetBetween( parentNodeDirectChild, sameLettedRefs, getUnboundedVars( letted.value ), allEagerFnScope );
             if( dec !== undefined && "above" in dec && bindAboveNode( letted, dec.above, sameLettedRefs ) )
             { process.env.PEBBLE_DBG_ALL && console.error( "[pop]   -> lca float-above" ); continue; }
             if( !( dec !== undefined && "atPlacement" in dec && letted.meta.siteScoped !== true ) )
@@ -1080,6 +1087,7 @@ function outermostFloatTargetBetween(
         let cur: IRTerm = ref as IRTerm;
         let outermost: IRFunc | IRRecursive | undefined = undefined;
         let barrier = false;
+        const refDeclScope = ref.meta.declaringScope;
         // Evaluation-frequency automaton. Binding above a target T makes
         // the value run whenever T's position is reached, so every
         // MULTI-continuation `Case` branch edge (a real dispatch — only
@@ -1103,6 +1111,27 @@ function outermostFloatTargetBetween(
                 && cur !== ( p as IRCase ).constrTerm
                 && !isOnlyNonFailingBranch( p, cur )
             ) pendingDispatch = !ignoreDispatch;
+            else if( p === placement )
+            {
+                // Reached `placement` itself (`IRFunc` / `IRDelayed` / etc.):
+                // never select `placement` as `outermost` (would bind ABOVE it).
+                cur = p;
+                break;
+            }
+            else if(
+                refDeclScope !== undefined
+                && ( p instanceof IRFunc || p instanceof IRDelayed )
+                && p.meta.fnScopeSym === refDeclScope
+            )
+            {
+                // Cannot float a partial binding above the function/thunk that declared it.
+                barrier = true;
+                break;
+            }
+            else if( p instanceof IRDelayed )
+            {
+                if( !ignoreDispatch ) pendingDispatch = true;
+            }
             else if( p instanceof IRFunc )
             {
                 // cannot leave the scope of a binder the value depends on

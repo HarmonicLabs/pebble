@@ -120,6 +120,8 @@ export class TirLettedExpr
         /** see `IRLettedMeta.eagerFnScope` */
         readonly eagerFnScope: boolean = false,
         _expandedWeight?: number | undefined,
+        /** see `IRLettedMeta.declaringScope` */
+        readonly declaringScope: symbol | undefined = undefined,
     ) {
         if(!(
             typeof varName === "string"
@@ -178,7 +180,8 @@ export class TirLettedExpr
             this._creationStack,
             this.siteScoped,
             this.eagerFnScope,
-            this.expandedWeight
+            this.expandedWeight,
+            this.declaringScope
         );
     }
 
@@ -201,6 +204,7 @@ export class TirLettedExpr
             {
                 ...( this.siteScoped ? { siteScoped: true } : {} ),
                 ...( this.eagerFnScope ? { eagerFnScope: true } : {} ),
+                ...( this.declaringScope ? { declaringScope: this.declaringScope } : {} ),
             }
         );
         // debug information: wherever the value ends up (inlined, bound, hoisted), it is

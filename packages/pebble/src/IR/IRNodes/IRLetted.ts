@@ -72,6 +72,12 @@ export interface IRLettedMeta extends BaseIRMetadata {
      * conservative dispatch-debt rule would otherwise re-bind per branch.
      */
     eagerFnScope?: boolean
+    /**
+     * Scope identity of the function/thunk (`IRFunc.meta.fnScopeSym` /
+     * `IRDelayed.meta.fnScopeSym`) in which this letted value was declared.
+     * Partial bindings may never float ABOVE their declaring function/thunk.
+     */
+    declaringScope?: symbol
 }
 
 export interface IRLettedMetadata extends IRMetadata {
