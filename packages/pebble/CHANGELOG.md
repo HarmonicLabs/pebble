@@ -2,6 +2,35 @@
 
 All notable changes to the **pebble compiler** (`@harmoniclabs/pebble`) are documented in this file.
 
+## v0.7.0
+
+`void <expr>;` statements with observable-effects-only optimization, default-on closed UPLC constant folding (4 KiB budget), generalized Plutus V3 IR/UPLC optimization passes, and IR/TIR scoping and recursion bug fixes.
+
+### Language
+
+- **`void <expr>;` statements (`VoidStmt` / `TirVoidStmt` / `TirVoidSeqExpr`).**
+  Added explicit `void <expr>;` statements for evaluating expressions solely for observable side effects (assertions, runtime errors, and traces) while preserving demand-driven dead-code elimination for unused `const` bindings.
+- **Interprocedural void-only function optimization (`optimizeVoidOnlyFunctions`).**
+  Non-exported functions called exclusively via `void fn(...)` are automatically specialized to `void` return type with dead return-value computations eliminated while preserving all assertions, errors, and traces. Dual-use helpers (called in both `void` and value positions) remain untouched.
+
+### Optimizations
+
+- **Default-on closed UPLC constant folding (`foldClosedConstants: true`, `foldClosedConstantsExtraByteBudget: 4096`).**
+  Enabled closed-redex constant folding by default in `productionUplcOptimizations` with a 4 KiB extra flat byte budget (25% of the 16 KiB mainnet tx limit), preserving source-map marks and `removeTraces` trace anchors while keeping folding disabled on 0-parameter unit tests (`pebble test`, `pebble debug`, `pebble profile`) and in `debugUplcOptimizations`.
+- **Generalized UPLC IR & backend optimization passes.**
+  Added `coalesceSingleBranchCasesAndReturnRoot`, `hoistFrequentConstantsAndReturnRoot`, `hoistLoopInvariantPartialBuiltinsAndReturnRoot`, `ensureUniqueBinderSymbols`, improved SAT/direct recursion in `handleRecursiveTerms`, deferred `Case(Constr 0)` multi-arg packing, and opt-in `factorColdBuiltinArgs` and `optimizeBindingLayout` (`scopeAndOrderBindingsAndReturnRoot`) passes.
+- **Shared effect-free IR analysis (`isEffectFree`).**
+  Unified pure/effect-free term analysis across `inlineSingleUseLetBindingsAndReturnRoot` and `removeUnusedVarsAndReturnRoot` so unused lambda parameters whose arguments may error or trace are never erroneously dropped.
+
+### Fixes
+
+- **Declaring-scope anchor for partial `IRLetted` bindings (`handleLetted`, `ExpressifyCtx`, `TirLettedExpr`).**
+  Tagged `IRFunc` / `IRDelayed` nodes with `fnScopeSym` and `IRLetted` nodes with `declaringScope` (and loop-body `underConditional = true`), preventing partial bindings from floating above their declaring function/thunk or across conditional branches; fixed `allEagerFnScope` aggregation across multiple refs.
+- **Invalidated cached `TirFuncExpr._deps` after `expressify`.**
+  Cleared `TirFuncExpr._deps` via `invalidateDeps()` when `expressify` rewrites `func.body.stmts` in place, fixing missed transitive recursion detection in nested closures.
+- **Parent-pointer hygiene in `coalesceSingleBranchCasesAndReturnRoot`.**
+  Fixed stale parent mutation when eliminating dead single-branch `Case(Constr 0)` wrappers at the root.
+
 ## v0.6.4
 
 Streaming execution-budget and script-size profiler (`pebble profile`) plus additional IR and UPLC optimization passes (`opt/pebble-v3-uplc` branch).
