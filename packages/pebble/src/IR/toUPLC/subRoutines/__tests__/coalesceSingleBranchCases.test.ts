@@ -10,6 +10,7 @@ import { ToUplcCtx } from "../../ctx/ToUplcCtx";
 import { Machine } from "@harmoniclabs/plutus-machine";
 import { Application, UPLCConst } from "@harmoniclabs/uplc";
 import { coalesceSingleBranchCasesAndReturnRoot } from "../coalesceSingleBranchCasesAndReturnRoot";
+import { _debug_assertClosedIR } from "../../../utils/isClosedIRTerm";
 
 function letBind( sym: symbol, val: IRTerm, body: IRTerm ): IRApp
 {
@@ -148,5 +149,61 @@ describe("coalesceSingleBranchCasesAndReturnRoot", () => {
 
         const out = coalesceSingleBranchCasesAndReturnRoot( root );
         expect( countCases( out ) ).toBe( 1 );
+    });
+
+    test("nested existingOuter coalescing re-collects before coalescing inner substituted field cases", () => {
+        // Outer `case outer of [\oa ob -> case outer of [\ia ib -> (case ib of [\x1 y1 -> x1]) + (case ib of [\x2 y2 -> y2])]]`
+        // Coalescing the inner `case outer` substitutes `ib -> ob` and eliminates `ib`'s binder;
+        // subsequent coalescing of the two cases on `ib` MUST scrutinize `ob`, never the dead symbol `ib`.
+        const outer = Symbol("outer");
+        const oa = Symbol("oa"), ob = Symbol("ob");
+        const ia = Symbol("ia"), ib = Symbol("ib");
+        const x1 = Symbol("x1"), y1 = Symbol("y1");
+        const x2 = Symbol("x2"), y2 = Symbol("y2");
+        const k = Symbol("k");
+
+        const root = new IRFunc(
+            [ k ],
+            letBind(
+                outer,
+                new IRConstr( 0, [
+                    new IRVar( k ),
+                    new IRConstr( 0, [
+                        _ir_apps( IRNative.addInteger, new IRVar( k ), IRConst.int( 1 ) ),
+                        _ir_apps( IRNative.addInteger, new IRVar( k ), IRConst.int( 2 ) )
+                    ])
+                ]),
+                new IRCase( new IRVar( outer ), [
+                    new IRFunc(
+                        [ oa, ob ],
+                        new IRCase( new IRVar( outer ), [
+                            new IRFunc(
+                                [ ia, ib ],
+                                _ir_apps(
+                                    IRNative.addInteger,
+                                    new IRVar( ia ),
+                                    _ir_apps(
+                                        IRNative.addInteger,
+                                        new IRCase( new IRVar( ib ), [ new IRFunc( [ x1, y1 ], new IRVar( x1 ) ) ] ),
+                                        new IRCase( new IRVar( ib ), [ new IRFunc( [ x2, y2 ], new IRVar( y2 ) ) ] )
+                                    )
+                                )
+                            )
+                        ])
+                    )
+                ])
+            )
+        );
+
+        const origUplc = ToUplcCtx.root().convert( root.clone() );
+        const out = coalesceSingleBranchCasesAndReturnRoot( root );
+        expect( () => _debug_assertClosedIR( out ) ).not.toThrow();
+        expect( countCases( out ) ).toBe( 2 );
+
+        const optUplc = ToUplcCtx.root().convert( out );
+        const r1 = Machine.eval( new Application( origUplc, UPLCConst.int( 10 ) ) );
+        const r2 = Machine.eval( new Application( optUplc, UPLCConst.int( 10 ) ) );
+        expect( r2.result ).toEqual( r1.result );
+        expect( ( r2.result as any ).value ).toBe( 33n );
     });
 });

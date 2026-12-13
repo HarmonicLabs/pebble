@@ -37,7 +37,7 @@ import { sanifyTree } from "./sanifyTree";
 export function coalesceSingleBranchCasesAndReturnRoot( root: IRTerm ): IRTerm
 {
     let didChange = true;
-    for( let iter = 0; didChange && iter < 8; iter++ )
+    for( let iter = 0; didChange && iter < 256; iter++ )
     {
         didChange = false;
         sanifyTree( root );
@@ -58,7 +58,7 @@ export function coalesceSingleBranchCasesAndReturnRoot( root: IRTerm ): IRTerm
 // 1. Dead single-branch `case` elimination
 // ---------------------------------------------------------------------------
 
-function alwaysReturnsConstr0( term: IRTerm, knownConstr0Vars: ReadonlySet<symbol>, knownConstr0Fns: ReadonlySet<symbol> ): boolean
+function alwaysReturnsConstr0( term: IRTerm, knownConstr0Vars: ReadonlySet<symbol>, knownConstr0Fns: ReadonlyMap<symbol, number> ): boolean
 {
     let cur: IRTerm = term;
     while( true )
@@ -84,8 +84,17 @@ function alwaysReturnsConstr0( term: IRTerm, knownConstr0Vars: ReadonlySet<symbo
         if( cur instanceof IRApp )
         {
             let head: IRTerm = cur;
-            while( head instanceof IRApp ) head = head.fn;
-            if( head instanceof IRVar && knownConstr0Fns.has( head.name ) ) return true;
+            let nArgs = 0;
+            while( head instanceof IRApp )
+            {
+                head = head.fn;
+                nArgs++;
+            }
+            if( head instanceof IRVar )
+            {
+                const arity = knownConstr0Fns.get( head.name );
+                if( arity !== undefined && nArgs === arity ) return true;
+            }
         }
         return false;
     }
@@ -93,14 +102,14 @@ function alwaysReturnsConstr0( term: IRTerm, knownConstr0Vars: ReadonlySet<symbo
 
 function collectKnownConstr0Info( root: IRTerm ): {
     knownConstr0Vars: Set<symbol>;
-    knownConstr0Fns: Set<symbol>;
+    knownConstr0Fns: Map<symbol, number>;
 }
 {
     const knownConstr0Vars = new Set<symbol>();
-    const knownConstr0Fns = new Set<symbol>();
+    const knownConstr0Fns = new Map<symbol, number>();
 
     const varBindings: Array<{ sym: symbol; rhs: IRTerm }> = [];
-    const fnBindings: Array<{ sym: symbol; body: IRTerm }> = [];
+    const fnBindings: Array<{ sym: symbol; arity: number; body: IRTerm }> = [];
 
     const recordBinding = ( sym: symbol, rhs: IRTerm ) => {
         varBindings.push({ sym, rhs });
@@ -128,8 +137,13 @@ function collectKnownConstr0Info( root: IRTerm ): {
         if( cur instanceof IRFunc )
         {
             let inner: IRTerm = cur;
-            while( inner instanceof IRFunc ) inner = inner.body;
-            fnBindings.push({ sym, body: inner });
+            let arity = 0;
+            while( inner instanceof IRFunc )
+            {
+                arity += inner.params.length;
+                inner = inner.body;
+            }
+            fnBindings.push({ sym, arity, body: inner });
         }
     };
 
@@ -160,12 +174,12 @@ function collectKnownConstr0Info( root: IRTerm ): {
     while( progress )
     {
         progress = false;
-        for( const { sym, body } of fnBindings )
+        for( const { sym, arity, body } of fnBindings )
         {
             if( knownConstr0Fns.has( sym ) ) continue;
             if( alwaysReturnsConstr0( body, knownConstr0Vars, knownConstr0Fns ) )
             {
-                knownConstr0Fns.add( sym );
+                knownConstr0Fns.set( sym, arity );
                 progress = true;
             }
         }
@@ -355,9 +369,12 @@ function coalesceRepeatedVarCases( root: IRTerm ): { root: IRTerm; changed: bool
         {
             if( group.length < 2 ) continue;
 
-            // Keep only occurrences that are still attached to the tree and not nested inside another occ in `group`
-            const occNodeSet = new Set<IRTerm>( group.map( g => g.node ) );
-            const validGroup = group.filter( g => isAttachedToRoot( g.node, root ) );
+            // Keep only occurrences that are still attached to the tree and still scrutinize `sym`
+            const validGroup = group.filter( g =>
+                isAttachedToRoot( g.node, root )
+                && g.node.constrTerm instanceof IRVar
+                && g.node.constrTerm.name === sym
+            );
             if( validGroup.length < 2 ) continue;
 
             // Partition occurrences by their enclosing closure (IRFunc that isn't a direct let/case-cont, or IRRecursive, or IRDelayed)
@@ -375,19 +392,33 @@ function coalesceRepeatedVarCases( root: IRTerm ): { root: IRTerm; changed: bool
 
                 // Verify that `lca` is strictly inside `scopeRoot` (or equal to `scopeRoot`)
                 if( !isDescendantOrEqual( lca, scopeRoot ) ) continue;
-                // Do not wrap if `lca` is itself one of the case nodes and already matches all others inside its own body
-                // (Wait: if `lca` IS one of the occurrences `c0`, then all other occurrences are inside `c0.cont.body` —
-                //  we can simply reuse `c0`'s existing `cont.params`!)
-                const existingOuter = cluster.find( c => c.node === lca );
+
+                // Ensure `target` is an expression position, never an `IRFunc` node itself
+                // (all occurrences under an `IRFunc` are necessarily inside `fn.body`, and wrapping
+                // `fn.body` preserves CBV evaluation order with any enclosing `IRApp.arg`!).
+                let target = lca;
+                while( target instanceof IRFunc )
+                {
+                    target = target.body;
+                }
+                if( !isDescendantOrEqual( target, scopeRoot ) ) continue;
+                if( !cluster.every( c => isDescendantOrEqual( c.node, target ) ) ) continue;
+
+                // If `target` IS one of the occurrences `c0`, all other occurrences are inside
+                // `c0.cont.body` — simply reuse `c0`'s existing `cont.params`!
+                const existingOuter = cluster.find( c => c.node === target );
                 if( existingOuter )
                 {
                     const outerParams = existingOuter.cont.params;
+                    const sortedInner = cluster
+                        .filter( c => c !== existingOuter )
+                        .sort( ( a, b ) => nodeDepth( b.node ) - nodeDepth( a.node ) );
                     let didSub = false;
-                    for( const occ of cluster )
+                    for( const occ of sortedInner )
                     {
-                        if( occ === existingOuter ) continue;
                         if( !isDescendantOrEqual( occ.node, existingOuter.cont.body ) ) continue;
                         if( !isAttachedToRoot( occ.node, root ) ) continue;
+                        if( isSymShadowedBetween( sym, existingOuter.cont.body, occ.node ) ) continue;
                         const repl = substituteParamsWithOuter( occ.cont, outerParams );
                         if( occ.node.parent )
                         {
@@ -395,36 +426,22 @@ function coalesceRepeatedVarCases( root: IRTerm ): { root: IRTerm; changed: bool
                             didSub = true;
                         }
                     }
-                    if( didSub ) changed = true;
+                    if( didSub )
+                    {
+                        // MUST return immediately so the outer loop re-collects `symScopeRoot` and
+                        // `byVar`: substituting `occ.cont.params` -> `outerParams` eliminates
+                        // `occ.cont.params` binders and rewrites inner `IRCase` scrutinees, so any
+                        // remaining entries in `byVar` for those old params are now stale!
+                        return { root, changed: true };
+                    }
                     continue;
                 }
 
                 // Soundness check: at least ONE occurrence in `cluster` must be strictly evaluated
-                // whenever `lca` is evaluated (so hoisting `case sym` to `lca` cannot introduce a new error
+                // whenever `target` is evaluated (so hoisting `case sym` to `target` cannot introduce a new error
                 // or extra work on a path that didn't unpack `sym`!).
-                const hasStrictOcc = cluster.some( c => isStrictlyEvaluatedIn( c.node, lca ) );
+                const hasStrictOcc = cluster.some( c => isStrictlyEvaluatedIn( c.node, target ) );
                 if( !hasStrictOcc ) continue;
-
-                // Ensure `lca` is not an IRFunc that is a direct let-fn or case continuation
-                // (we must wrap an expression position, e.g. `fn.body`, never replace an `IRCase` continuation directly with a non-IRFunc!)
-                let target = lca;
-                if(
-                    target instanceof IRFunc
-                    && target.parent instanceof IRApp
-                    && target.parent.fn === target
-                ) {
-                    target = target.parent;
-                }
-                else if(
-                    target instanceof IRFunc
-                    && target.parent instanceof IRCase
-                    && target.parent.constrTerm !== target
-                ) {
-                    // Wrap `target.body` instead!
-                    target = target.body;
-                    if( !cluster.every( c => isDescendantOrEqual( c.node, target ) ) ) continue;
-                    if( !cluster.some( c => isStrictlyEvaluatedIn( c.node, target ) ) ) continue;
-                }
 
                 // Make sure no occurrence in `cluster` is shadowed by a re-binding of `sym` between `target` and `occ`
                 if( cluster.some( c => isSymShadowedBetween( sym, target, c.node ) ) ) continue;
