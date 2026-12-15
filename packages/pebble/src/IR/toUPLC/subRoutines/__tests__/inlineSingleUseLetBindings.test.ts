@@ -2,6 +2,7 @@ import { IRApp, _ir_apps } from "../../../IRNodes/IRApp";
 import { IRCase } from "../../../IRNodes/IRCase";
 import { IRConst } from "../../../IRNodes/IRConst";
 import { IRConstr } from "../../../IRNodes/IRConstr";
+import { IRDelayed } from "../../../IRNodes/IRDelayed";
 import { IRError } from "../../../IRNodes/IRError";
 import { IRFunc } from "../../../IRNodes/IRFunc";
 import { IRNative } from "../../../IRNodes/IRNative";
@@ -556,6 +557,69 @@ describe("inlineSingleUseLetBindings", () => {
 
         const out = inlineSingleUseLetBindingsAndReturnRoot( root );
         expect( containsVar( out, mkPair ) ).toBe( false );
+    });
+
+    test("impure single-use let is NOT sunk into a multi-branch IRCase continuation", () => {
+        // ((λp. case cond [addInt p 1, 99]) (headList xs))
+        // `headList xs` can fail; sinking it into branch 0 would silently skip the
+        // failure whenever `cond` takes branch 1!
+        const p = Symbol("p");
+        const xs = Symbol("xs");
+        const cond = Symbol("cond");
+        const value = new IRApp( IRNative.headList, new IRVar( xs ) );
+        const body = new IRCase(
+            new IRVar( cond ),
+            [
+                _ir_apps( IRNative.addInteger, new IRVar( p ), IRConst.int( 1n ) ),
+                IRConst.int( 99n ),
+            ]
+        );
+        const root = letApp( p, value, body );
+
+        const out = inlineSingleUseLetBindingsAndReturnRoot( root );
+        expect( isLetApp( out, p ) ).toBe( true );
+        expect( containsVar( out, p ) ).toBe( true );
+    });
+
+    test("pure single-use computation IS still inlined into a multi-branch IRCase continuation", () => {
+        // ((λp. case cond [addInt p 1, 99]) (addInt a b))
+        // `addInt a b` is total & trace-free; each branch runs at most once, so
+        // inlining avoids computing it on the other branch without changing semantics.
+        const p = Symbol("p");
+        const a = Symbol("a");
+        const b = Symbol("b");
+        const cond = Symbol("cond");
+        const value = _ir_apps( IRNative.addInteger, new IRVar( a ), new IRVar( b ) );
+        const body = new IRCase(
+            new IRVar( cond ),
+            [
+                _ir_apps( IRNative.addInteger, new IRVar( p ), IRConst.int( 1n ) ),
+                IRConst.int( 99n ),
+            ]
+        );
+        const root = letApp( p, value, body );
+
+        const out = inlineSingleUseLetBindingsAndReturnRoot( root );
+        expect( isLetApp( out, p ) ).toBe( false );
+        expect( containsVar( out, p ) ).toBe( false );
+    });
+
+    test("impure single-use let is NOT sunk inside a conditional IRDelayed branch", () => {
+        const p = Symbol("p");
+        const xs = Symbol("xs");
+        const cond = Symbol("cond");
+        const value = new IRApp( IRNative.headList, new IRVar( xs ) );
+        const body = _ir_apps(
+            IRNative.strictIfThenElse,
+            new IRVar( cond ),
+            new IRDelayed( new IRVar( p ) ),
+            new IRDelayed( IRConst.int( 99n ) )
+        );
+        const root = letApp( p, value, body );
+
+        const out = inlineSingleUseLetBindingsAndReturnRoot( root );
+        expect( isLetApp( out, p ) ).toBe( true );
+        expect( containsVar( out, p ) ).toBe( true );
     });
 
 });

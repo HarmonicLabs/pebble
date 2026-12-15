@@ -341,4 +341,27 @@ function checkAll( a: data, b: data, c: data, d: data ): void {
         expect( evalApplied( term, okBytes, okList, badInt, okConstr ).result ).toBeInstanceOf( CEKError );
         expect( evalApplied( term, okBytes, okList, okMap, badInt ).result ).toBeInstanceOf( CEKError );
     });
+
+    test( "void v forces a fallible const before a conditional branch that skips v", async () => {
+        const src = `
+export function main( flag: data, xs: data ): int {
+    const v = (xs as List<data>).head();
+    void v;
+    if ((flag as int) == 0) {
+        return 99;
+    } else {
+        return v as int;
+    }
+}`;
+        const term = await compileExport( src, "main" );
+        // flag == 0 skips the else branch, but `void v;` must still force `head()` on empty list!
+        const emptyList = UPLCConst.data( new DataList([]) );
+        const nonEmpty = UPLCConst.data( new DataList([ new DataI( 42 ) ]) );
+        const badHead = UPLCConst.data( new DataList([ new DataB( new Uint8Array([ 1 ]) ) ]) );
+
+        expect( evalApplied( term, UPLCConst.data( new DataI( 0 ) ), emptyList ).result ).toBeInstanceOf( CEKError );
+        expect( ( evalApplied( term, UPLCConst.data( new DataI( 0 ) ), badHead ).result as any ).value ).toBe( BigInt( 99 ) );
+        expect( ( evalApplied( term, UPLCConst.data( new DataI( 1 ) ), nonEmpty ).result as any ).value ).toBe( BigInt( 42 ) );
+        expect( evalApplied( term, UPLCConst.data( new DataI( 1 ) ), emptyList ).result ).toBeInstanceOf( CEKError );
+    });
 });

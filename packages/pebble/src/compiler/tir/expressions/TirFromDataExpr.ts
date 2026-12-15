@@ -379,87 +379,89 @@ export function _inlineMultiSopConstrFromData(
     _visitedSops: Set<string> = new Set()
 ): IRTerm
 {
-    {
-        // BACKSTOP: recursive runtime struct in the eager data decoder
-        const key = sop_t.toTirTypeKey();
-        if( _visitedSops.has( key ) )
-        throw new Error(
-            `recursive runtime struct '${sop_t.toString()}' cannot be decoded from data; `
-            + "declare it as a `data struct` to cross the data boundary"
-        );
-        _visitedSops.add( key );
-    }
-
-    if( sop_t.constructors.length <= 1 )
-    return _inilneSingeSopConstrFromData( sop_t, dataExprIR, _visitedSops );
-
-    // Case(unConstrData(data), [\idxSym fieldsListSym ->
-    //     Case(idxSym, [
-    //         IRConstr(0, [...fields_of_ctor_0]),
-    //         IRConstr(1, [...fields_of_ctor_1]),
-    //         ...
-    //     ])
-    // ])
-    const idxSym = Symbol("ctorIdx");
-    const fieldsListSym = Symbol("fieldsList");
-
-    const continuations: IRTerm[] = sop_t.constructors.map( ( constr, constrIdx ) =>
-    {
-        if( constr.fields.length === 0 )
-        return new IRHoisted( new IRConstr( constrIdx, [] ) );
-
-        if( constr.fields.length === 1 ) {
-            const value_t = getUnaliased( constr.fields[0].type );
-            if( !isTirType( value_t ) ) throw new Error("TirFromDataExpr: unreachable");
-
-            return new IRConstr( constrIdx, [
-                _inlineFromData(
-                    value_t,
-                    _ir_apps(
-                        IRNative.headList,
-                        new IRVar( fieldsListSym )
-                    ),
-                    _visitedSops
-                )
-            ]);
-        }
-
-        return new IRConstr(
-            constrIdx,
-            constr.fields.map( ( field, i ) => {
-                const field_t = getUnaliased( field.type );
-                if( !isTirType( field_t ) ) throw new Error("TirFromDataExpr: unreachable");
-
-                return _inlineFromData(
-                    field_t,
-                    _ir_apps(
-                        IRNative.headList,
-                        i === 0
-                            ? new IRVar( fieldsListSym )
-                            : _ir_apps(
-                                IRNative.dropList,
-                                IRConst.int( i ),
-                                new IRVar( fieldsListSym )
-                            )
-                    ),
-                    _visitedSops
-                );
-            } )
-        );
-    });
-
-    return new IRCase(
-        _ir_apps( IRNative.unConstrData, dataExprIR ),
-        [
-            new IRFunc(
-                [ idxSym, fieldsListSym ],
-                new IRCase(
-                    new IRVar( idxSym ),
-                    continuations
-                )
-            )
-        ]
+    // BACKSTOP: recursive runtime struct in the eager data decoder
+    const key = sop_t.toTirTypeKey();
+    if( _visitedSops.has( key ) )
+    throw new Error(
+        `recursive runtime struct '${sop_t.toString()}' cannot be decoded from data; `
+        + "declare it as a `data struct` to cross the data boundary"
     );
+    _visitedSops.add( key );
+
+    try {
+        if( sop_t.constructors.length <= 1 )
+        return _inilneSingeSopConstrFromData( sop_t, dataExprIR, _visitedSops );
+
+        // Case(unConstrData(data), [\idxSym fieldsListSym ->
+        //     Case(idxSym, [
+        //         IRConstr(0, [...fields_of_ctor_0]),
+        //         IRConstr(1, [...fields_of_ctor_1]),
+        //         ...
+        //     ])
+        // ])
+        const idxSym = Symbol("ctorIdx");
+        const fieldsListSym = Symbol("fieldsList");
+
+        const continuations: IRTerm[] = sop_t.constructors.map( ( constr, constrIdx ) =>
+        {
+            if( constr.fields.length === 0 )
+            return new IRHoisted( new IRConstr( constrIdx, [] ) );
+
+            if( constr.fields.length === 1 ) {
+                const value_t = getUnaliased( constr.fields[0].type );
+                if( !isTirType( value_t ) ) throw new Error("TirFromDataExpr: unreachable");
+
+                return new IRConstr( constrIdx, [
+                    _inlineFromData(
+                        value_t,
+                        _ir_apps(
+                            IRNative.headList,
+                            new IRVar( fieldsListSym )
+                        ),
+                        _visitedSops
+                    )
+                ]);
+            }
+
+            return new IRConstr(
+                constrIdx,
+                constr.fields.map( ( field, i ) => {
+                    const field_t = getUnaliased( field.type );
+                    if( !isTirType( field_t ) ) throw new Error("TirFromDataExpr: unreachable");
+
+                    return _inlineFromData(
+                        field_t,
+                        _ir_apps(
+                            IRNative.headList,
+                            i === 0
+                                ? new IRVar( fieldsListSym )
+                                : _ir_apps(
+                                    IRNative.dropList,
+                                    IRConst.int( i ),
+                                    new IRVar( fieldsListSym )
+                                )
+                        ),
+                        _visitedSops
+                    );
+                } )
+            );
+        });
+
+        return new IRCase(
+            _ir_apps( IRNative.unConstrData, dataExprIR ),
+            [
+                new IRFunc(
+                    [ idxSym, fieldsListSym ],
+                    new IRCase(
+                        new IRVar( idxSym ),
+                        continuations
+                    )
+                )
+            ]
+        );
+    } finally {
+        _visitedSops.delete( key );
+    }
 }
 
 // new cached hoisted helpers (mirroring TirToDataExpr pattern)

@@ -22,7 +22,14 @@ export function _compileOptionalDefaultExpr(
     typeHint: TirType | undefined
 ): TirExpr | undefined
 {
-    const left = _compileExpr( ctx, expr.left, typeHint ? new TirSopOptT( typeHint ) : undefined );
+    // When `typeHint` is already `Optional<T>` (optional chaining `optA ?? optB`),
+    // forward `typeHint` directly instead of double-wrapping it into `Optional<Optional<T>>`.
+    const leftHint = !typeHint
+        ? undefined
+        : getOptTypeArg( typeHint ) !== undefined
+            ? typeHint
+            : new TirSopOptT( typeHint );
+    const left = _compileExpr( ctx, expr.left, leftHint );
     if( !left ) return undefined;
 
     const leftType = left.type;
@@ -38,7 +45,12 @@ export function _compileOptionalDefaultExpr(
 
     const optType = new TirSopOptT( unwrappedType );
 
-    const right = _compileExpr( ctx, expr.right, unwrappedType );
+    const rightHint = (
+        typeHint
+        && !canAssignTo( unwrappedType, typeHint )
+        && ( canAssignTo( optType, typeHint ) || isOptionalEncodingBridge( optType, typeHint ) )
+    ) ? optType : unwrappedType;
+    const right = _compileExpr( ctx, expr.right, rightHint );
     if( !right ) return undefined;
 
     const isUnwrappedReturn = canAssignTo( right.type, unwrappedType );

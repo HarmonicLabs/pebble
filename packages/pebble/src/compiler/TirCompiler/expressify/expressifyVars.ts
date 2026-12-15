@@ -23,6 +23,7 @@ import { tirReverseList } from "../../tir/expressions/reverseList";
 import { TirIsExpr } from "../../tir/expressions/TirIsExpr";
 import { TirElemAccessExpr } from "../../tir/expressions/TirElemAccessExpr";
 import { TirExpr } from "../../tir/expressions/TirExpr";
+import { TirType } from "../../tir/types/TirType";
 import { TirFailExpr } from "../../tir/expressions/TirFailExpr";
 import { TirFromDataExpr } from "../../tir/expressions/TirFromDataExpr";
 import { TirFuncExpr } from "../../tir/expressions/TirFuncExpr";
@@ -122,9 +123,10 @@ export function expressifyVars(
     //
     // we don't have property access in TermIR (or UPLC)
     if( expr instanceof TirPropAccessExpr ) {
+        const preExpressifyObjType = expr.object.type;
         const objectExpr = expressifyVars( ctx, expr.object );
         expr.object = objectExpr;
-        return expressifyPropAccess( ctx, expr );
+        return expressifyPropAccess( ctx, expr, preExpressifyObjType );
     }
 
     if( expr instanceof TirVariableAccessExpr ) {
@@ -341,7 +343,8 @@ export function expressifyVars(
 
 function expressifyPropAccess(
     ctx: ExpressifyCtx,
-    propAccessExpr: TirPropAccessExpr
+    propAccessExpr: TirPropAccessExpr,
+    preExpressifyObjType?: TirType
 ): TirExpr
 {
     let expr = propAccessExpr.object;
@@ -510,7 +513,12 @@ function expressifyPropAccess(
             // we extract the property inplace below (outside this block)
         }
 
-        const objType = getUnaliased( expr.type );
+        const exprObjType = getUnaliased( expr.type );
+        const narrowedObjType = preExpressifyObjType ? getUnaliased( preExpressifyObjType ) : exprObjType;
+        const objType =
+            !isSingleConstrStruct( exprObjType ) && isSingleConstrStruct( narrowedObjType )
+                ? narrowedObjType
+                : exprObjType;
 
         if( objType instanceof TirLinearMapEntryT ) {
             // LinearMapEntry<K,V> is Pair<Data,Data> at runtime

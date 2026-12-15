@@ -294,65 +294,68 @@ export function _inlineSingleSopConstrToData(
     if( sop_t.constructors.length !== 1 )
     throw new Error("_inilneSingeSopConstrFromData: multiple constructors");
 
-    _assertNotRecursiveSop( sop_t, _visitedSops );
+    const key = _assertNotRecursiveSop( sop_t, _visitedSops );
+    try {
+        const constr = sop_t.constructors[0];
 
-    const constr = sop_t.constructors[0];
+        // untagged: `listData( fields )` instead of `constrData( 0, fields )`
+        const wrapFields = ( fieldsIR: IRTerm ): IRTerm => sop_t.untagged
+            ? _ir_apps( IRNative.listData, fieldsIR )
+            : _ir_apps( IRNative.constrData, IRConst.int( 0 ), fieldsIR );
 
-    // untagged: `listData( fields )` instead of `constrData( 0, fields )`
-    const wrapFields = ( fieldsIR: IRTerm ): IRTerm => sop_t.untagged
-        ? _ir_apps( IRNative.listData, fieldsIR )
-        : _ir_apps( IRNative.constrData, IRConst.int( 0 ), fieldsIR );
+        if( constr.fields.length === 0 )
+        return new IRHoisted( IRConst.data(
+            sop_t.untagged ? new DataList( [] ) : new DataConstr( 0, [] )
+        ) );
 
-    if( constr.fields.length === 0 )
-    return new IRHoisted( IRConst.data(
-        sop_t.untagged ? new DataList( [] ) : new DataConstr( 0, [] )
-    ) );
+        if( constr.fields.length === 1 ) {
+            const value_t = getUnaliased( constr.fields[0].type );
+            if( !isTirType( value_t ) ) throw new Error("TirFromDataExpr: unreachable");
 
-    if( constr.fields.length === 1 ) {
-        const value_t = getUnaliased( constr.fields[0].type );
-        if( !isTirType( value_t ) ) throw new Error("TirFromDataExpr: unreachable");
+            return wrapFields(
+                _ir_apps(
+                    IRNative.mkCons,
+                    _inlineToData(
+                        value_t,
+                        // get unique field
+                        new IRCase(
+                            exprIR, [ IRNative._id ]
+                        ),
+                        _visitedSops
+                    ),
+                    IRConst.listOf( data_t )([])
+                )
+            );
+        }
+
+        let lst: IRTerm = IRConst.listOf( data_t )([]);
+        const fieldsVarsNames = constr.fields.map( f => Symbol( f.name ) );
+        for( let i = constr.fields.length - 1; i >= 0; i-- )
+        {
+            const filedExpr = new IRVar( fieldsVarsNames[ i ] );
+            const field_t = getUnaliased( constr.fields[i].type );
+            if( !isTirType( field_t ) ) throw new Error("TirFromDataExpr: unreachable");
+
+            lst = _ir_apps(
+                IRNative.mkCons,
+                _inlineToData( field_t, filedExpr, _visitedSops ),
+                lst
+            );
+        }
 
         return wrapFields(
-            _ir_apps(
-                IRNative.mkCons,
-                _inlineToData(
-                    value_t,
-                    // get unique field
-                    new IRCase(
-                        exprIR, [ IRNative._id ]
-                    ),
-                    _visitedSops
-                ),
-                IRConst.listOf( data_t )([])
+            new IRCase(
+                exprIR, [
+                    new IRFunc(
+                        fieldsVarsNames,
+                        lst
+                    )
+                ]
             )
         );
+    } finally {
+        _visitedSops.delete( key );
     }
-
-    let lst: IRTerm = IRConst.listOf( data_t )([]);
-    const fieldsVarsNames = constr.fields.map( f => Symbol( f.name ) );
-    for( let i = constr.fields.length - 1; i >= 0; i-- )
-    {
-        const filedExpr = new IRVar( fieldsVarsNames[ i ] );
-        const field_t = getUnaliased( constr.fields[i].type );
-        if( !isTirType( field_t ) ) throw new Error("TirFromDataExpr: unreachable");
-
-        lst = _ir_apps(
-            IRNative.mkCons,
-            _inlineToData( field_t, filedExpr, _visitedSops ),
-            lst
-        );
-    }
-
-    return wrapFields(
-        new IRCase(
-            exprIR, [
-                new IRFunc(
-                    fieldsVarsNames,
-                    lst
-                )
-            ]
-        )
-    );
 }
 
 export function _inlineMultiSopConstrToData(
@@ -364,42 +367,45 @@ export function _inlineMultiSopConstrToData(
     if( sop_t.constructors.length <= 1 )
     return _inlineSingleSopConstrToData( sop_t, exprIR, _visitedSops );
 
-    _assertNotRecursiveSop( sop_t, _visitedSops );
-
-    const cases: IRTerm[] = sop_t.constructors.map(( constr, constrIdx ) =>
-    {
-        if( constr.fields.length === 0 )
-        return new IRHoisted( IRConst.data( new DataConstr( constrIdx, [] ) ) );
-
-        let lst: IRTerm = IRConst.listOf( data_t )([]);
-        const fieldsVarsNames = constr.fields.map( f => Symbol( f.name ) );
-        for( let i = constr.fields.length - 1 ; i >= 0; i-- )
+    const key = _assertNotRecursiveSop( sop_t, _visitedSops );
+    try {
+        const cases: IRTerm[] = sop_t.constructors.map(( constr, constrIdx ) =>
         {
-            const filedExpr = new IRVar( fieldsVarsNames[i] );
-            const field_t = getUnaliased( constr.fields[i].type );
-            if( !isTirType( field_t ) ) throw new Error("TirFromDataExpr: unreachable");
+            if( constr.fields.length === 0 )
+            return new IRHoisted( IRConst.data( new DataConstr( constrIdx, [] ) ) );
 
-            lst = _ir_apps(
-                IRNative.mkCons,
-                _inlineToData( field_t, filedExpr, _visitedSops ),
-                lst
+            let lst: IRTerm = IRConst.listOf( data_t )([]);
+            const fieldsVarsNames = constr.fields.map( f => Symbol( f.name ) );
+            for( let i = constr.fields.length - 1 ; i >= 0; i-- )
+            {
+                const filedExpr = new IRVar( fieldsVarsNames[i] );
+                const field_t = getUnaliased( constr.fields[i].type );
+                if( !isTirType( field_t ) ) throw new Error("TirFromDataExpr: unreachable");
+
+                lst = _ir_apps(
+                    IRNative.mkCons,
+                    _inlineToData( field_t, filedExpr, _visitedSops ),
+                    lst
+                );
+            }
+
+            return new IRFunc(
+                fieldsVarsNames,
+                _ir_apps(
+                    IRNative.constrData,
+                    IRConst.int( constrIdx ),
+                    lst
+                )
             );
-        }
+        });
 
-        return new IRFunc(
-            fieldsVarsNames,
-            _ir_apps(
-                IRNative.constrData,
-                IRConst.int( constrIdx ),
-                lst
-            )
+        return new IRCase(
+            exprIR,
+            cases
         );
-    });
-
-    return new IRCase(
-        exprIR,
-        cases
-    );
+    } finally {
+        _visitedSops.delete( key );
+    }
 }
 
 /**
@@ -408,7 +414,7 @@ export function _inlineMultiSopConstrToData(
  * every data-crossing of a recursive runtime struct with a located
  * diagnostic before IR generation; landing here means a path was missed.
  */
-function _assertNotRecursiveSop( sop_t: TirSoPStructType, visited: Set<string> ): void
+function _assertNotRecursiveSop( sop_t: TirSoPStructType, visited: Set<string> ): string
 {
     const key = sop_t.toTirTypeKey();
     if( visited.has( key ) )
@@ -417,6 +423,7 @@ function _assertNotRecursiveSop( sop_t: TirSoPStructType, visited: Set<string> )
         + "declare it as a `data struct` to cross the data boundary"
     );
     visited.add( key );
+    return key;
 }
 
 

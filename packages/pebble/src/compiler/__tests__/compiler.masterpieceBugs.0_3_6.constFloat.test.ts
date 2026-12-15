@@ -5,6 +5,14 @@ import { fromUtf8, fromHex } from "@harmoniclabs/uint8array-utils";
 import { parseUPLC, UPLCConst, Application } from "@harmoniclabs/uplc";
 import { CEKConst, CEKError, Machine } from "@harmoniclabs/plutus-machine";
 import { DataConstr, DataI, DataB, Data } from "@harmoniclabs/plutus-data";
+import { isSafeToEagerlyEvaluate } from "../../IR/toUPLC/subRoutines/handleLetted/isSafeToFloatOutOfLambda";
+import { IRApp } from "../../IR/IRNodes/IRApp";
+import { IRCase } from "../../IR/IRNodes/IRCase";
+import { IRConst } from "../../IR/IRNodes/IRConst";
+import { IRError } from "../../IR/IRNodes/IRError";
+import { IRFunc } from "../../IR/IRNodes/IRFunc";
+import { IRNative } from "../../IR/IRNodes/IRNative";
+import { IRVar } from "../../IR/IRNodes/IRVar";
 
 // Bug 16 from `the-cardano-masterpiece` (PEBBLE_BUGS.md):
 // a `const` referenced only inside a lambda was inlined into the closure
@@ -123,6 +131,70 @@ trace allDiff ? 1 : 0;
 const xs: List<bytes> = [];
 const ys: List<bytes> = [];
 const ok = xs.every( c => c == ys.head() );
+trace ok ? 1 : 0;
+`);
+        expect( logs ).toEqual( [ "1" ] );
+    });
+
+    test("isSafeToEagerlyEvaluate unwraps IRCase branch IRFuncs and rejects failing >=1-field arms", () => {
+        const scrut = new IRVar( Symbol("scrut") );
+        const x = Symbol("x");
+        // 1-field branch whose body can fail (explicit IRError or partial builtin)
+        const failingCase = new IRCase(
+            scrut,
+            [
+                new IRFunc([ x ], new IRError("boom")),
+                IRConst.int( 0 ),
+            ]
+        );
+        expect( isSafeToEagerlyEvaluate( failingCase ) ).toBe( false );
+
+        const partialHeadCase = new IRCase(
+            scrut,
+            [
+                new IRFunc([ x ], new IRApp( IRNative.headList, new IRVar( x ) )),
+                IRConst.int( 0 ),
+            ]
+        );
+        expect( isSafeToEagerlyEvaluate( partialHeadCase ) ).toBe( false );
+
+        // 1-field branch whose body is purely total (returns a value or adds ints) stays safe
+        const totalCase = new IRCase(
+            scrut,
+            [
+                new IRFunc([ x ], new IRApp( new IRApp( IRNative.addInteger, new IRVar( x ) ), IRConst.int( 1 ) )),
+                IRConst.int( 0 ),
+            ]
+        );
+        expect( isSafeToEagerlyEvaluate( totalCase ) ).toBe( true );
+
+        // 1-field branch returning a closure whose body fails is NOT yet called -> total
+        const inner = Symbol("inner");
+        const deferredClosureCase = new IRCase(
+            scrut,
+            [
+                new IRFunc([ x ], new IRFunc([ inner ], new IRError("deferred"))),
+                new IRFunc([ inner ], IRConst.int( 0 )),
+            ]
+        );
+        expect( isSafeToEagerlyEvaluate( deferredClosureCase ) ).toBe( true );
+    });
+
+    test("match with failing >=1-field branch does NOT float out of a skipped closure", async () => {
+        // End-to-end check: a `match` on `Optional<List<int>>` whose `Some{ value }`
+        // arm calls partial `value.head()` must stay inside the skipped closure and
+        // must not crash eagerly when `xs` is empty.
+        const { logs } = await runBudget(`
+const xs: List<int> = [];
+const opt: Optional<List<int>> = Some{ value: [] };
+const ok = xs.every( _ => {
+    let h = 0;
+    match opt {
+        when Some{ value }: { h = value.head(); }
+        when None{}: { h = 1; }
+    }
+    return h == 0;
+});
 trace ok ? 1 : 0;
 `);
         expect( logs ).toEqual( [ "1" ] );

@@ -134,4 +134,54 @@ trace pick( M.Second{ k: 37 } );
         expect(diagnosticsLength).toBe(0);
         expect(logs).toEqual(["31", "37"]);
     });
+
+    test("narrows local const bindings (TirLettedExpr) in if and assert for Data and SoP structs", async () => {
+        const { logs, diagnosticsLength } = await runIsolated(`
+struct Wrap {
+    Wrap { inner: M }
+}
+
+struct M {
+    First{ n: int }
+    Second{ k: int }
+}
+
+runtime struct SopM {
+    A { x: int }
+    B { y: int }
+}
+
+function pickData( w: Wrap ): int {
+    const b = w.inner;
+    if (b is First) {
+        return b.n;
+    } else {
+        return b.k;
+    }
+}
+
+function assertData( w: Wrap ): int {
+    const b = w.inner;
+    assert b is First;
+    return b.n;
+}
+
+function pickSop( flag: boolean ): int {
+    const s = flag ? SopM.A{ x: 41 } : SopM.B{ y: 43 };
+    if (s is A) {
+        return s.x;
+    } else {
+        return s.y;
+    }
+}
+
+trace pickData( Wrap.Wrap{ inner: M.First{ n: 10 } } );
+trace pickData( Wrap.Wrap{ inner: M.Second{ k: 20 } } );
+trace assertData( Wrap.Wrap{ inner: M.First{ n: 30 } } );
+trace pickSop( true );
+trace pickSop( false );
+`);
+        expect(diagnosticsLength).toBe(0);
+        expect(logs).toEqual(["10", "20", "30", "41", "43"]);
+    });
 });

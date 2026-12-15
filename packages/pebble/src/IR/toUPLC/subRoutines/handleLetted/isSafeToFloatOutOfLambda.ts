@@ -178,13 +178,15 @@ function comptimeInt( term: IRTerm ): bigint | undefined {
  * recursive helper call would stop floating out of closures and be
  * re-evaluated per call — the BUG 16 / BUG 24 compute-once regressions.
  */
-export function isSafeToEagerlyEvaluate( term: IRTerm ): boolean {
+export function isSafeToEagerlyEvaluate( term: IRTerm, maxSteps: number = Infinity ): boolean {
     const emptyEnv: ReadonlyMap<symbol, IRTerm> = new Map();
     const stack: Array<{ term: IRTerm; env: ReadonlyMap<symbol, IRTerm>; depth: number }> = [
         { term, env: emptyEnv, depth: 0 }
     ];
+    let steps = 0;
     while( stack.length > 0 )
     {
+        if( ++steps > maxSteps ) return false;
         const frame = stack.pop()!;
         const { env, depth } = frame;
         let t = unwrapValueLike( frame.term );
@@ -233,8 +235,28 @@ export function isSafeToEagerlyEvaluate( term: IRTerm ): boolean {
                 }
                 continue;
             }
-            // branch selection is unknown -> require everything safe
-            for( const c of t.children() ) stack.push({ term: c, env, depth });
+            // branch selection is unknown -> require everything safe.
+            // Note: the selected `IRCase` continuation is APPLIED to the constructor's
+            // fields, so an `IRFunc` continuation's body actually EXECUTES (unlike an
+            // unapplied lambda value skipped above). Unwrap one `IRFunc` layer per branch
+            // (matching `containsExpensiveWork`) so failing `match` arms with >= 1 field
+            // are never misclassified as total / safe to float out of closures or branches!
+            if( t.continuations.length === 0 ) return false;
+            stack.push({ term: t.constrTerm, env, depth });
+            for( const branch of t.continuations ) {
+                const b = unwrapValueLike( branch );
+                if( b instanceof IRFunc ) {
+                    let branchEnv = env;
+                    if( env.size > 0 ) {
+                        const copied = new Map( env );
+                        for( const p of b.params ) copied.delete( p );
+                        branchEnv = copied;
+                    }
+                    stack.push({ term: b.body, env: branchEnv, depth });
+                } else {
+                    stack.push({ term: b, env, depth });
+                }
+            }
             continue;
         }
 

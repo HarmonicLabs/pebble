@@ -20,9 +20,11 @@ export function _compileCallExpr(
     typeHint: TirType | undefined
 ): TirCallExpr | undefined
 {
-    if(!( typeHint instanceof TirFuncT )) typeHint = undefined;
-
-    const funcExpr = _compileExpr( ctx, expr.funcExpr, typeHint );
+    // `typeHint` is the expected type of the call's *return value*, never the
+    // callee itself — forwarding a function-typed return hint (e.g. `(data) => void`
+    // for a thunk call `thunk()`) corrupts anonymous callee signatures into the
+    // return type.
+    const funcExpr = _compileExpr( ctx, expr.funcExpr, undefined );
     if( !funcExpr ) return undefined;
 
     if( !( funcExpr.type instanceof TirFuncT ) ) return ctx.error(

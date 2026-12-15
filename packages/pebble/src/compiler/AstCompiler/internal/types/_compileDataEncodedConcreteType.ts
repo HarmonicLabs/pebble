@@ -17,6 +17,15 @@ import { getDataFuncSignature } from "./getDataFuncSignature";
 import { referenceSymbol } from "../../utils/symbols";
 
 
+function isOptionalTypeExpr( typeExpr: AstTypeExpr ): boolean
+{
+    return typeExpr instanceof AstNativeOptionalType || (
+        typeExpr instanceof AstNamedTypeExpr
+        && typeExpr.path.length === 0
+        && typeExpr.name.text === "Optional"
+    );
+}
+
 export function _compileDataEncodedConcreteType(
     ctx: AstCompilationCtx,
     typeExpr: AstTypeExpr,
@@ -31,11 +40,11 @@ export function _compileDataEncodedConcreteType(
     if( typeExpr instanceof AstBytesType ) return ctx.program.stdTypes.bytes;
     if( typeExpr instanceof AstNativeOptionalType )
     {
-        const compiledArg = _compileDataEncodedConcreteType( ctx, typeExpr.typeArg );
+        const compiledArg = _compileDataEncodedConcreteType( ctx, typeExpr.typeArg, optionalsAsSop );
         if(!(
             compiledArg
             // && compiledArg.isConcrete()
-            && compiledArg.hasDataEncoding()
+            && ( optionalsAsSop || compiledArg.hasDataEncoding() )
         )) return undefined;
 
         return ctx.program.getAppliedGeneric(
@@ -117,7 +126,13 @@ export function _compileDataEncodedConcreteType(
                 DiagnosticCode._0_is_not_defined,
                 typeExpr.name.range, typeExpr.name.text
             );
-            const genericKey = possibleTirNames.dataTirName ?? possibleTirNames.sopTirName;
+            const isOptionalGeneric = possibleTirNames.sopTirName === TirSopOptT.toTirTypeKey();
+            const genericKey = ( optionalsAsSop && isOptionalGeneric )
+                ? possibleTirNames.sopTirName
+                : ( possibleTirNames.dataTirName ?? possibleTirNames.sopTirName );
+            const holdsValues =
+                genericKey === TirListT.toTirTypeKey()
+                || genericKey === TirLinearMapT.toTirTypeKey();
             const arity = ctx.program.getGenericArity( genericKey );
             if( typeof arity === "number" && typeExpr.tyArgs.length !== arity ) return ctx.error(
                 DiagnosticCode.Generic_type_0_requires_1_type_argument_s,
@@ -126,12 +141,16 @@ export function _compileDataEncodedConcreteType(
             const compiledArgs: import("../../../tir/types/TirType").TirType[] = [];
             for( const aExpr of typeExpr.tyArgs )
             {
-                const a = _compileDataEncodedConcreteType( ctx, aExpr, optionalsAsSop );
+                const a = _compileDataEncodedConcreteType(
+                    ctx,
+                    aExpr,
+                    holdsValues && isOptionalTypeExpr( aExpr ) ? false : optionalsAsSop
+                );
                 if( !a ) return undefined;
                 // a `List` or a `LinearMap` holds UPLC values, in a signature too:
                 // a runtime struct, which a parameter may be, is not one
                 if(
-                    ( genericKey === TirListT.toTirTypeKey() || genericKey === TirLinearMapT.toTirTypeKey() )
+                    holdsValues
                     && getUnaliased( a ) instanceof TirSoPStructType
                 ) return ctx.error(
                     DiagnosticCode.A_0_holds_plain_values_and_1_is_a_runtime_struct_which_has_no_data_encoding_Declare_it_as_a_data_struct_or_keep_such_values_in_a_recursive_runtime_struct,

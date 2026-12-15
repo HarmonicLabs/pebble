@@ -177,6 +177,40 @@ export function main( n: int ): int {
         expect( ds.length ).toBeGreaterThan( 0 );
         expect( ds.join("\n") ).toContain( "cannot be converted" );
     });
+
+    test("non-recursive DAG runtime struct (reused across sibling fields) round-trips through Optional", async () => {
+        const uplc = await compileFn("main", `
+runtime struct Pair {
+    Pair { x: int, y: int }
+}
+runtime struct TwoPairs {
+    TwoPairs { a: Pair, b: Pair }
+}
+function mkOpt( n: int ): Optional<TwoPairs> {
+    if (n > 0) {
+        return Some{
+            value: TwoPairs.TwoPairs{
+                a: Pair.Pair{ x: n, y: n + 1 },
+                b: Pair.Pair{ x: n + 2, y: n + 3 }
+            }
+        };
+    }
+    return undefined;
+}
+export function main( n: int ): int {
+    match mkOpt( n ) {
+        when Some{ value }: {
+            const TwoPairs{ a, b } = value;
+            return a.x + a.y + b.x + b.y;
+        }
+        when None{}: {
+            return 0;
+        }
+    }
+}`);
+        expect( evalInt1( uplc, 10n ) ).toBe( 46n );
+        expect( evalInt1( uplc, 0n ) ).toBe( 0n );
+    });
 });
 
 // --------------------------------------------------------------------------

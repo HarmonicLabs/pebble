@@ -25,6 +25,7 @@ import { IRCase } from "../../IRNodes/IRCase";
 import { IRConst } from "../../IRNodes/IRConst";
 import { IRConstr } from "../../IRNodes/IRConstr";
 import { IRDelayed } from "../../IRNodes/IRDelayed";
+import { IRForced } from "../../IRNodes/IRForced";
 import { IRFunc } from "../../IRNodes/IRFunc";
 import { IRHoisted } from "../../IRNodes/IRHoisted";
 import { IRLetted } from "../../IRNodes/IRLetted";
@@ -54,6 +55,20 @@ export function inlineSingleUseLetBindingsAndReturnRoot( term: IRTerm ): IRTerm
         outer: while( stack.length > 0 )
         {
             const t = stack.pop()!;
+
+            // Simplify `force(delay(x))` -> `x` when trace-free.
+            if(
+                t instanceof IRForced
+                && t.forced instanceof IRDelayed
+                && !( irMeta( t ).tracePoints?.length )
+                && !( irMeta( t.forced ).tracePoints?.length )
+            ) {
+                const inner = t.forced.delayed;
+                term = replaceWithBody( term, t, inner );
+                didChange = true;
+                stack.push( inner );
+                continue;
+            }
 
             if(
                 t instanceof IRApp
@@ -804,6 +819,27 @@ function countVarUses(
         {
             childTrapped = true;
             childDepth = depth + 1;
+        }
+        else if( t instanceof IRDelayed && !allowImmediateApp && t.parent instanceof IRApp )
+        {
+            // Conditional thunk argument (e.g. lazy ifThenElse / chooseList branch)
+            // may execute 0 times; never sink an impure value inside it.
+            childTrapped = true;
+        }
+        else if( t instanceof IRCase )
+        {
+            // Scrutinee always evaluates in the same context as `t`.
+            stack.push( { node: t.constrTerm, trapped, depth } );
+            // Multi-branch `IRCase` continuations execute conditionally (0 or 1 times).
+            // Sinking an impure/failing/tracing value (`!allowImmediateApp`) into one
+            // branch would skip its effect whenever another branch is taken.
+            // Pure values remain transparent because each branch runs at most once.
+            const contTrapped = trapped || ( !allowImmediateApp && t.continuations.length > 1 );
+            for( const cont of t.continuations )
+            {
+                stack.push( { node: cont, trapped: contTrapped, depth } );
+            }
+            continue;
         }
         else if( t instanceof IRFunc )
         {

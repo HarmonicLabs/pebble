@@ -153,7 +153,12 @@ export function readOnEveryPath(
     userFunction: ( call: TirCallExpr ) => { fn: TirFuncExpr, isMethod: boolean } | undefined
 ): boolean
 {
-    return everyWayReads( stmts.slice(), new Set([ varName ]), program, { userFunction, paramReads: new Map() } );
+    return everyWayReads(
+        stmts,
+        new Set([ varName ]),
+        program,
+        { userFunction, paramReads: new Map(), nodeVarNames: new Map() }
+    );
 }
 
 /** how a user `const`'s reads are found (see `readOnEveryPath`) */
@@ -161,20 +166,124 @@ interface UserConstReads {
     readonly userFunction: ( call: TirCallExpr ) => { fn: TirFuncExpr, isMethod: boolean } | undefined;
     /** whether each function reads each parameter on every way; `false` while being found (recursion) */
     readonly paramReads: Map<TirFuncExpr, Map<number, boolean>>;
+    /** cached variable names read anywhere inside each TIR node */
+    readonly nodeVarNames: Map<object, Set<string>>;
 }
 
-function everyWayReads( queue: TirStmt[], forcing: Set<string>, program: TypedProgram, rules: UserConstReads ): boolean
-{
-    const reads = ( expr: TirExpr ) => exprComputes( expr, forcing, program, rules );
-    const holds = ( parts: readonly any[] ) => parts.some( p => readsAnyOf( p, forcing ) );
-    const branch = ( s: TirStmt | undefined ): TirStmt[] => s === undefined ? [] : s instanceof TirBlockStmt ? s.stmts.slice() : [ s ];
-    let stmt: TirStmt | undefined;
-    while( ( stmt = queue.shift() ) !== undefined )
-    {
-        if( forcing.size === 0 ) return false;
+const DEAD_ALIVE_SENTINEL = "\0alive";
 
-        if( stmt instanceof TirReturnStmt ) return stmt.value !== undefined && reads( stmt.value );
-        if( stmt instanceof TirFailStmt ) return true;
+function forcingKey( forcing: ReadonlySet<string> ): string
+{
+    if( forcing.size === 0 ) return "";
+    if( forcing.size === 1 )
+    {
+        for( const x of forcing ) return x;
+    }
+    return [ ...forcing ].sort().join("\0");
+}
+
+function pruneForcingForRest(
+    forcing: Set<string>,
+    restSlices: readonly (readonly TirStmt[])[],
+    cache: Map<object, Set<string>>
+): Set<string>
+{
+    if( forcing.size === 0 ) return forcing;
+    if( restSlices.length === 0 ) return new Set([ DEAD_ALIVE_SENTINEL ]);
+    const kept = new Set<string>();
+    for( const name of forcing )
+    {
+        if( name === DEAD_ALIVE_SENTINEL ) continue;
+        let used = false;
+        outer: for( const slice of restSlices )
+        {
+            for( const s of slice )
+            {
+                if( getNodeVarNames( s, cache ).has( name ) )
+                {
+                    used = true;
+                    break outer;
+                }
+            }
+        }
+        if( used ) kept.add( name );
+    }
+    return kept.size > 0 ? kept : new Set([ DEAD_ALIVE_SENTINEL ]);
+}
+
+function everyWayReads(
+    stmts: readonly TirStmt[],
+    forcing: Set<string>,
+    program: TypedProgram,
+    rules: UserConstReads
+): boolean
+{
+    const res = evalBlockReads( stmts, 0, forcing, [], program, rules );
+    return res !== null && res.length === 0;
+}
+
+/**
+ * Linear-time summary evaluation of `stmts[startIdx..]` with outer continuations `afterSlices`.
+ * Returns:
+ * - `null`: at least one path exits (`return`/`break`/`continue`) or reaches empty `forcing` without reading `forcing`.
+ * - `[]`: every path either reads `forcing` or fails (`fail`).
+ * - `Set<string>[]` (non-empty, deduplicated): the `forcing` sets on paths that fall off the end of `stmts`.
+ */
+function evalBlockReads(
+    stmts: readonly TirStmt[],
+    startIdx: number,
+    forcing: Set<string>,
+    afterSlices: readonly (readonly TirStmt[])[],
+    program: TypedProgram,
+    rules: UserConstReads
+): Set<string>[] | null
+{
+    const cache = rules.nodeVarNames;
+    const reads = ( expr: TirExpr ) => exprComputes( expr, forcing, program, rules );
+    const holds = ( parts: readonly any[] ) => parts.some( p => readsAnyOf( p, forcing, cache ) );
+    const holdsRest = ( idx: number ): boolean => {
+        for( let j = idx + 1; j < stmts.length; j++ )
+        {
+            if( readsAnyOf( stmts[j], forcing, cache ) ) return true;
+        }
+        for( const slice of afterSlices )
+        {
+            for( const s of slice )
+            {
+                if( readsAnyOf( s, forcing, cache ) ) return true;
+            }
+        }
+        return false;
+    };
+    const branch = ( s: TirStmt | undefined ): readonly TirStmt[] =>
+        s === undefined ? [] : s instanceof TirBlockStmt ? s.stmts : [ s ];
+
+    const evalContinuation = (
+        fallthroughs: Set<string>[],
+        nextIdx: number
+    ): Set<string>[] | null => {
+        const contMerged = new Map<string, Set<string>>();
+        for( const fs of fallthroughs )
+        {
+            const contRes = evalBlockReads( stmts, nextIdx, fs, afterSlices, program, rules );
+            if( contRes === null ) return null;
+            for( const cfs of contRes )
+            {
+                if( cfs.size === 0 ) return null;
+                const key = forcingKey( cfs );
+                if( !contMerged.has( key ) ) contMerged.set( key, cfs );
+            }
+        }
+        return [ ...contMerged.values() ];
+    };
+
+    for( let idx = startIdx; idx < stmts.length; idx++ )
+    {
+        if( forcing.size === 0 ) return null;
+        const stmt = stmts[idx];
+
+        if( stmt instanceof TirReturnStmt ) return ( stmt.value !== undefined && reads( stmt.value ) ) ? [] : null;
+        if( stmt instanceof TirFailStmt ) return [];
         // The expression a statement evaluates HERE (an assert's condition, the condition of
         // an `if`, what a `match` matches) is a part like the branches and what follows are:
         // a read it holds, even one it may not get to (an argument of a function that may
@@ -182,47 +291,76 @@ function everyWayReads( queue: TirStmt[], forcing: Set<string>, program: TypedPr
         // statement, and the value is computed before it.
         if( stmt instanceof TirAssertStmt )
         {
-            if( reads( stmt.condition ) ) return true;
+            if( reads( stmt.condition ) ) return [];
             // a read in the condition and one in what follows: they meet here
-            if( holds( [ stmt.condition ] ) && holds( queue ) ) return true;
+            if( holds( [ stmt.condition ] ) && holdsRest( idx ) ) return [];
             continue;
         }
-        if( stmt instanceof TirIfStmt )
+        if( stmt instanceof TirIfStmt || stmt instanceof TirMatchStmt )
         {
-            if( reads( stmt.condition ) ) return true;
-            const ways = [ branch( stmt.thenBranch ), branch( stmt.elseBranch ) ];
-            // reads in two of the condition, the branches and what follows: they meet here
-            if( [ [ stmt.condition ], ...ways, queue ].filter( holds ).length >= 2 ) return true;
-            return ways.every( way => everyWayReads( [ ...way, ...queue ], new Set( forcing ), program, rules ) );
-        }
-        if( stmt instanceof TirMatchStmt )
-        {
-            if( reads( stmt.matchExpr ) ) return true;
-            // a value no case matches fails
-            const ways = [ ...stmt.cases.map( c => c.body ), ...( stmt.wildcardCase ? [ stmt.wildcardCase.body ] : [] ) ].map( branch );
-            if( [ [ stmt.matchExpr ], ...ways, queue ].filter( holds ).length >= 2 ) return true;
-            return ways.every( way => everyWayReads( [ ...way, ...queue ], new Set( forcing ), program, rules ) );
+            const headExpr = stmt instanceof TirIfStmt ? stmt.condition : stmt.matchExpr;
+            if( reads( headExpr ) ) return [];
+            const ways = stmt instanceof TirIfStmt
+                ? [ branch( stmt.thenBranch ), branch( stmt.elseBranch ) ]
+                : [ ...stmt.cases.map( c => c.body ), ...( stmt.wildcardCase ? [ stmt.wildcardCase.body ] : [] ) ].map( branch );
+            // reads in two of the condition/matchExpr, the branches and what follows: they meet here
+            let partsHolding = ( holds( [ headExpr ] ) ? 1 : 0 ) + ( holdsRest( idx ) ? 1 : 0 );
+            if( partsHolding >= 2 ) return [];
+            for( const w of ways )
+            {
+                if( holds( w ) && ++partsHolding >= 2 ) return [];
+            }
+            const restSlices = idx + 1 < stmts.length ? [ stmts.slice( idx + 1 ), ...afterSlices ] : afterSlices;
+            const merged = new Map<string, Set<string>>();
+            for( const way of ways )
+            {
+                const wayRes = evalBlockReads( way, 0, new Set( forcing ), restSlices, program, rules );
+                if( wayRes === null ) return null;
+                for( const fs of wayRes )
+                {
+                    if( fs.size === 0 ) return null;
+                    const pruned = pruneForcingForRest( fs, restSlices, cache );
+                    const key = forcingKey( pruned );
+                    if( !merged.has( key ) ) merged.set( key, pruned );
+                }
+            }
+            const fallthroughs = [ ...merged.values() ];
+            if( fallthroughs.length === 0 ) return [];
+            if( fallthroughs.length === 1 )
+            {
+                forcing = fallthroughs[0];
+                continue;
+            }
+            return evalContinuation( fallthroughs, idx + 1 );
         }
         if( stmt instanceof TirTraceStmt ) continue;
         if( stmt instanceof TirVoidStmt )
         {
             if( !exprCannotFail( stmt.expr, program ) )
             {
-                if( reads( stmt.expr ) ) return true;
-                if( holds( [ stmt.expr ] ) && holds( queue ) ) return true;
+                if( reads( stmt.expr ) ) return [];
+                if( holds( [ stmt.expr ] ) && holdsRest( idx ) ) return [];
             }
             continue;
         }
         if( stmt instanceof TirBlockStmt )
         {
-            queue.unshift( ...stmt.stmts );
-            continue;
+            const restSlices = idx + 1 < stmts.length ? [ stmts.slice( idx + 1 ), ...afterSlices ] : afterSlices;
+            const blkRes = evalBlockReads( stmt.stmts, 0, forcing, restSlices, program, rules );
+            if( blkRes === null ) return null;
+            if( blkRes.length === 0 ) return [];
+            if( blkRes.length === 1 )
+            {
+                forcing = blkRes[0];
+                continue;
+            }
+            return evalContinuation( blkRes, idx + 1 );
         }
         if( isTirVarDecl( stmt ) )
         {
             const forces = stmt.initExpr !== undefined && reads( stmt.initExpr );
             // a constructor's pattern checks the value where it is declared
-            if( forces && stmt instanceof TirNamedDeconstructVarDecl && constructorCount( stmt.type ) > 1 ) return true;
+            if( forces && stmt instanceof TirNamedDeconstructVarDecl && constructorCount( stmt.type ) > 1 ) return [];
             for( const name of stmt.introducedVars() )
             {
                 if( forces ) forcing.add( name );
@@ -240,17 +378,17 @@ function everyWayReads( queue: TirStmt[], forcing: Set<string>, program: TypedPr
         if( stmt instanceof TirForStmt || stmt instanceof TirWhileStmt || stmt instanceof TirForOfStmt )
         {
             // computed before the loop, whatever its body reads it for
-            if( readsAnyOf( stmt, forcing ) ) return true;
+            if( readsAnyOf( stmt, forcing, cache ) ) return [];
             // what the body assigns may hold anything after it
             for( const name of assignedNames( stmt ) ) forcing.delete( name );
             continue;
         }
 
         // `break`, `continue`: not outside a loop body
-        return false;
+        return null;
     }
-    // the end of the function (a contract method, a function returning nothing)
-    return false;
+    // falling off the end of this block
+    return forcing.size === 0 ? null : [ forcing ];
 }
 
 /**
@@ -262,7 +400,7 @@ function strictlyReads( expr: TirExpr, names: ReadonlySet<string>, program: Type
 {
     const reads = ( e: TirExpr ) => strictlyReads( e, names, program, rules );
     if( expr instanceof TirVariableAccessExpr ) return names.has( expr.varName );
-    if( expr instanceof TirFuncExpr ) return rules !== undefined && readsAnyOf( expr, names );
+    if( expr instanceof TirFuncExpr ) return rules !== undefined && readsAnyOf( expr, names, rules.nodeVarNames );
     if(
         expr instanceof TirParentesizedExpr
         || expr instanceof TirTypeConversionExpr
@@ -310,7 +448,7 @@ function strictlyReads( expr: TirExpr, names: ReadonlySet<string>, program: Type
 function exprComputes( expr: TirExpr, names: ReadonlySet<string>, program: TypedProgram, rules: UserConstReads ): boolean
 {
     if( strictlyReads( expr, names, program, rules ) ) return true;
-    const withReads = exprParts( expr, program, rules ).filter( p => readsAnyOf( p.expr, names ) );
+    const withReads = exprParts( expr, program, rules ).filter( p => readsAnyOf( p.expr, names, rules.nodeVarNames ) );
     if( withReads.length >= 2 ) return true;
     return withReads.length === 1 && withReads[0].always && exprComputes( withReads[0].expr, names, program, rules );
 }
@@ -367,7 +505,7 @@ function readsParam( fn: TirFuncExpr, i: number, program: TypedProgram, rules: U
     if( memo !== undefined ) return memo;
     known.set( i, false );
     const param = fn.params[i];
-    const result = param !== undefined && everyWayReads( fn.body.stmts.slice(), new Set([ param.name ]), program, rules );
+    const result = param !== undefined && everyWayReads( fn.body.stmts, new Set([ param.name ]), program, rules );
     known.set( i, result );
     return result;
 }
@@ -529,9 +667,43 @@ function assignedNames( stmt: any, names: Set<string> = new Set() ): Set<string>
     return names;
 }
 
-/** whether `node` reads any of `names`, anywhere in it */
-function readsAnyOf( node: any, names: ReadonlySet<string> ): boolean
+const EMPTY_VAR_SET: Set<string> = new Set();
+
+function getNodeVarNames( node: any, cache: Map<object, Set<string>> ): Set<string>
 {
+    if( typeof node !== "object" || node === null ) return EMPTY_VAR_SET;
+    const hit = cache.get( node );
+    if( hit !== undefined ) return hit;
+    const vars = new Set<string>();
+    cache.set( node, vars );
+    if( node instanceof TirVariableAccessExpr )
+    {
+        vars.add( node.varName );
+        return vars;
+    }
+    for( const child of tirChildren( node ) )
+    {
+        for( const v of getNodeVarNames( child, cache ) ) vars.add( v );
+    }
+    return vars;
+}
+
+/** whether `node` reads any of `names`, anywhere in it */
+function readsAnyOf( node: any, names: ReadonlySet<string>, cache?: Map<object, Set<string>> ): boolean
+{
+    if( cache !== undefined )
+    {
+        const vars = getNodeVarNames( node, cache );
+        if( names.size <= vars.size )
+        {
+            for( const n of names ) if( vars.has( n ) ) return true;
+        }
+        else
+        {
+            for( const v of vars ) if( names.has( v ) ) return true;
+        }
+        return false;
+    }
     if( node instanceof TirVariableAccessExpr ) return names.has( node.varName );
     return tirChildren( node ).some( child => readsAnyOf( child, names ) );
 }
