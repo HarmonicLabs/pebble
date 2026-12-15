@@ -302,6 +302,99 @@ export function hoistPartialBuiltins( root: IRTerm ): boolean
 
     if( candidates.length === 0 ) return false;
 
+    // For cold (non-repeated-scope) partial builtins, sum-of-occurrences across
+    // mutually-exclusive `IRCase` arms overstates dynamic execution count:
+    // hoisting `equalsInteger 4` that appears once in each of 3 disjoint arms
+    // adds 5 CEK steps unconditionally at startup while saving at most 2 steps
+    // on the taken arm. Compute the maximum number of times each hashKey can
+    // execute on a SINGLE execution path (max across IRCase continuations).
+    const candidateKeyByNode = new Map<IRTerm, string>();
+    for( const c of candidates ) candidateKeyByNode.set( c.node, c.hashKey );
+
+    function computeMaxPathCounts( start: IRTerm ): Map<string, number>
+    {
+        // Iterative post-order traversal (deep chains can exceed the JS call stack: PEBBLE_BUGS 95).
+        const nodes: IRTerm[] = [ start ];
+        const visited: boolean[] = [ false ];
+        const results = new Map<IRTerm, Map<string, number>>();
+
+        while( nodes.length > 0 )
+        {
+            const top = nodes.length - 1;
+            const node = nodes[ top ];
+            if( !visited[ top ] )
+            {
+                visited[ top ] = true;
+                if( node instanceof IRCase )
+                {
+                    nodes.push( node.constrTerm );
+                    visited.push( false );
+                    for( let i = node.continuations.length - 1; i >= 0; i-- )
+                    {
+                        nodes.push( node.continuations[ i ] );
+                        visited.push( false );
+                    }
+                }
+                else
+                {
+                    const ch = node.children();
+                    for( let i = ch.length - 1; i >= 0; i-- )
+                    {
+                        nodes.push( ch[ i ] );
+                        visited.push( false );
+                    }
+                }
+                continue;
+            }
+
+            nodes.pop();
+            visited.pop();
+
+            const acc = new Map<string, number>();
+            const ownKey = candidateKeyByNode.get( node );
+            if( ownKey !== undefined ) acc.set( ownKey, 1 );
+
+            if( node instanceof IRCase )
+            {
+                const scrutMap = results.get( node.constrTerm );
+                results.delete( node.constrTerm );
+                if( scrutMap )
+                {
+                    for( const [ k, v ] of scrutMap ) acc.set( k, ( acc.get( k ) ?? 0 ) + v );
+                }
+                const armMax = new Map<string, number>();
+                for( const cont of node.continuations )
+                {
+                    const cm = results.get( cont );
+                    results.delete( cont );
+                    if( !cm ) continue;
+                    for( const [ k, v ] of cm )
+                    {
+                        const prev = armMax.get( k ) ?? 0;
+                        if( v > prev ) armMax.set( k, v );
+                    }
+                }
+                for( const [ k, v ] of armMax ) acc.set( k, ( acc.get( k ) ?? 0 ) + v );
+            }
+            else
+            {
+                for( const child of node.children() )
+                {
+                    const cm = results.get( child );
+                    results.delete( child );
+                    if( !cm ) continue;
+                    for( const [ k, v ] of cm ) acc.set( k, ( acc.get( k ) ?? 0 ) + v );
+                }
+            }
+
+            if( acc.size > 0 ) results.set( node, acc );
+        }
+
+        return results.get( start ) ?? new Map<string, number>();
+    }
+
+    const maxPathCounts = computeMaxPathCounts( root );
+
     // Wrap smaller nArgs first (e.g. `andByteString False` before `andByteString False MASK`)
     // so shared 1-arg flag prefixes are deduplicated across all 2-arg mask applications.
     candidates.sort( ( a, b ) => a.nArgs - b.nArgs );
@@ -317,6 +410,7 @@ export function hoistPartialBuiltins( root: IRTerm ): boolean
         const allVarsInvariant = varSyms.every( s => ( symBindDepth.get( s ) ?? repeatedDepth ) < repeatedDepth );
         const inRepeatedScope = repeatedDepth > 0 && allVarsInvariant;
         const count = hashCounts.get( hashKey ) ?? 0;
+        const pathCount = maxPathCounts.get( hashKey ) ?? 0;
 
         // Check if parent is also a hoistable partial application extending this node
         const parentIsAlsoPartial =
@@ -334,23 +428,31 @@ export function hoistPartialBuiltins( root: IRTerm ): boolean
         }
         else
         {
-            // Outside repeated scopes, hoisting a partial builtin onto the outer spine
-            // at count === 2 adds a new top-level binding (pushing nearby bindings toward
-            // dbn >= 128 and adding CEK startup steps) for negligible flat savings.
-            // Require count >= 3 in cold code; inside repeated scopes, count >= 2 saves
-            // CEK steps on every iteration (single-occurrence loop-invariant partials are
-            // handled locally by `hoistLoopInvariantPartialBuiltinsAndReturnRoot`).
-            const minCount = inRepeatedScope ? 2 : 3;
-            if( count < minCount ) continue;
+            // Outside repeated scopes, hoisting a partial builtin costs ~5 CEK
+            // startup steps and saves ~2 steps per dynamic call, so it only pays
+            // off on CPU/mem when >= 3 calls can execute on a single path
+            // (`pathCount >= 3`). Inside repeated scopes, `count >= 2` saves
+            // CEK steps on every iteration.
+            if( inRepeatedScope )
+            {
+                if( count < 2 ) continue;
+            }
+            else
+            {
+                if( pathCount < 3 ) continue;
+            }
         }
 
         if( isClosed && isClosedIRTerm( node ) )
         {
-            // Shared across multiple sites: hoist globally to deduplicate.
+            // Shared across multiple sites: wrap in `IRHoisted` with `forceHoist: false`
+            // so `replaceHoistedWithLetted` lets `handleLetted` place it at the dominator
+            // of its uses (right outside the loop/branch that uses it) instead of
+            // forcing it to the global script root on every invocation.
             _modifyChildFromTo(
                 parent,
                 node,
-                new IRHoisted( node, { forceHoist: inRepeatedScope } )
+                new IRHoisted( node, { forceHoist: false } )
             );
             changed = true;
         }

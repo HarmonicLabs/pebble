@@ -398,8 +398,24 @@ export class ExpressifyCtx
         );
 
         const fieldsMap: Map<string, string> = new Map();
+        const dataListT = new TirListT( data_t );
+        let curTail: TirLettedExpr = lettedFields;
         for( let i = 0; i < constr.fields.length; i++ )
         {
+            if( i > 0 )
+            {
+                curTail = this.introduceLettedConstant(
+                    getUniqueInternalName(`${varName}_tail_${i}`),
+                    new TirCallExpr(
+                        TirNativeFunc.tailList( data_t ),
+                        [ curTail ],
+                        dataListT,
+                        structExpr.range
+                    ),
+                    structExpr.range,
+                    siteScoped
+                );
+            }
             const field = constr.fields[i];
             const fieldName = field.name;
             const fieldVarName = getUniqueInternalName(`${varName}_${fieldName}`);
@@ -407,14 +423,11 @@ export class ExpressifyCtx
 
             const lettedField = this.introduceLettedConstant(
                 fieldVarName,
-                // FieldType.fromData( lettedFields[i] )
+                // FieldType.fromData( headList( curTail ) )
                 new TirFromDataExpr(
-                    new TirElemAccessExpr(
-                        lettedFields,
-                        new TirLitIntExpr(
-                            BigInt(i),
-                            structExpr.range
-                        ),
+                    new TirCallExpr(
+                        TirNativeFunc.headList( data_t ),
+                        [ curTail ],
                         data_t,
                         structExpr.range
                     ),
@@ -585,6 +598,9 @@ export class ExpressifyCtx
         const hasRest = typeof stmt.rest === "string";
 
         const fieldsMap: Map<string, string> = new Map();
+        const dataListT = new TirListT( data_t );
+        let curTail: TirLettedExpr = lettedFields;
+        let curTailIdx = 0;
         for( let i = 0; i < constr.fields.length; i++ )
         {
             const field = constr.fields[i];
@@ -594,20 +610,32 @@ export class ExpressifyCtx
             const isFieldToIntroduce = fieldsToIntroduce.includes( fieldName )
             if( !hasRest && !isFieldToIntroduce ) continue; // skip unused field
 
+            while( curTailIdx < i )
+            {
+                curTailIdx++;
+                curTail = this.introduceLettedConstant(
+                    getUniqueInternalName(`${varName}_tail_${curTailIdx}`),
+                    new TirCallExpr(
+                        TirNativeFunc.tailList( data_t ),
+                        [ curTail ],
+                        dataListT,
+                        structExpr.range
+                    ),
+                    structExpr.range
+                );
+            }
+
             const fieldVarDecl = stmt.fields.get( fieldName );
 
             const fieldVarName = getUniqueInternalName(`${varName}_${fieldName}`);
             
             const lettedField = this.introduceLettedConstant(
                 fieldVarName,
-                // FieldType.fromData( lettedFields[i] )
+                // FieldType.fromData( headList( curTail ) )
                 new TirFromDataExpr(
-                    new TirElemAccessExpr(
-                        lettedFields,
-                        new TirLitIntExpr(
-                            BigInt(i),
-                            structExpr.range
-                        ),
+                    new TirCallExpr(
+                        TirNativeFunc.headList( data_t ),
+                        [ curTail ],
                         data_t,
                         structExpr.range
                     ),

@@ -214,30 +214,49 @@ export class TirCaseExpr
         const branchCtx = ctx.newChild();
 
         // bind each used field with a let in declaration order.
-        // sort by ctor field index so earlier extractions don't need to
-        // re-drop past already-bound fields.
+        // sort by ctor field index and step incrementally along a shared
+        // tailList spine so multi-field extraction takes O(maxIdx) tailLists
+        // instead of O(sum(idx)).
         usedFields.sort( ( a, b ) => a.idx - b.idx );
 
-        const bindings: { sym: symbol, extract: IRTerm }[] = usedFields.map( f => {
+        const bindings: { sym: symbol, extract: IRTerm }[] = [];
+        let curListExpr: () => IRTerm = () => fieldsListLetted.clone();
+        let curIdx = 0;
+        for( let k = 0; k < usedFields.length; k++ ) {
+            const f = usedFields[k];
             const varDecl = pattern.fields.get( f.name );
             if(!( varDecl instanceof TirSimpleVarDecl ))
                 throw new Error("case pattern not expressified.");
             const sym = branchCtx.defineVar( varDecl.name, varDecl );
-            return {
+            const delta = f.idx - curIdx;
+            const hasMoreFields = k + 1 < usedFields.length;
+            let listAtField: IRTerm;
+            if( delta === 0 ) {
+                listAtField = curListExpr();
+            } else {
+                const dropped = _ir_apps(
+                    IRNative.dropList,
+                    IRConst.int( delta ),
+                    curListExpr()
+                );
+                if( hasMoreFields ) {
+                    const tailSym = Symbol(`fields_t${f.idx}`);
+                    bindings.push({ sym: tailSym, extract: dropped });
+                    curListExpr = () => new IRVar( tailSym );
+                    curIdx = f.idx;
+                    listAtField = new IRVar( tailSym );
+                } else {
+                    listAtField = dropped;
+                }
+            }
+            bindings.push({
                 sym,
                 extract: _inlineFromData(
                     f.type,
-                    _ir_apps(
-                        IRNative.headList,
-                        _ir_apps(
-                            IRNative.dropList,
-                            IRConst.int( f.idx ),
-                            fieldsListLetted.clone()
-                        )
-                    )
+                    _ir_apps( IRNative.headList, listAtField )
                 )
-            };
-        });
+            });
+        }
 
         // build nested let-bindings around the body
         let result: IRTerm = matchedArm.body.toIR( branchCtx );
@@ -634,6 +653,27 @@ export class TirCaseExpr
                 .map( f => f.name )
                 .filter( fName => pattern.fields.has( fName ) );
 
+            // Build a shared `IRLetted` tailList chain so accessing multiple
+            // fields in the same arm walks `fieldsListSym` once in O(maxIdx)
+            // instead of O(sum(fieldIdx)). Unused tails are DCE'd and single-ref
+            // tails inline automatically in `handleLetted`.
+            const maxUsedIdx = usedFieldsCtorNames.reduce( ( m, fName ) => {
+                const idx = ctor.fields.findIndex( f => f.name === fName );
+                return idx > m ? idx : m;
+            }, -1 );
+            const tailMakers: Array<() => IRTerm> = [];
+            if( maxUsedIdx >= 0 ) {
+                tailMakers[0] = () => new IRVar( fieldsListSym );
+                for( let idx = 1; idx <= maxUsedIdx; idx++ ) {
+                    const prevMaker = tailMakers[idx - 1];
+                    const tailSym = Symbol(`${ctor.name}_tail_${idx}`);
+                    tailMakers[idx] = () => new IRLetted(
+                        tailSym,
+                        _ir_apps( IRNative.tailList, prevMaker() )
+                    );
+                }
+            }
+
             for( const fName of usedFieldsCtorNames ) {
                 const patternVarDecl = pattern.fields.get( fName );
                 if(!( patternVarDecl instanceof TirSimpleVarDecl ))
@@ -641,6 +681,7 @@ export class TirCaseExpr
                 const fieldIdx = ctor.fields.findIndex( f => f.name === fName );
                 if( fieldIdx < 0 ) throw new Error("case pattern not expressified.");
                 const fieldType = patternVarDecl.type;
+                const makeTail = tailMakers[ fieldIdx ];
                 armCtx.defineDeferredAccess( patternVarDecl.name, () =>
                     new IRLetted(
                         Symbol(`${ctor.name}_${fName}`),
@@ -648,11 +689,7 @@ export class TirCaseExpr
                             fieldType,
                             _ir_apps(
                                 IRNative.headList,
-                                _ir_apps(
-                                    IRNative.dropList,
-                                    IRConst.int( fieldIdx ),
-                                    new IRVar( fieldsListSym )
-                                )
+                                makeTail()
                             )
                         )
                     ),

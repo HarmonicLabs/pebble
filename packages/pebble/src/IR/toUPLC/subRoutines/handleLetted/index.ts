@@ -369,13 +369,72 @@ export function handleLettedAndReturnRoot( term: IRTerm ): IRTerm
 
         if( wasSingleReferenceButRecursive )
         {
-            // OPTIMIZATION:
-            // TODO:
-            // see the general case below
+            // Hoist outside the highest enclosing `IRRecursive` (without escaping
+            // past an enclosing `IRCase` branch/guard or free-var binder), rather
+            // than blindly wrapping the global script root when `unbounded.size === 0`
+            // (which taxed every unused branch and early-exit path at startup).
             const unbounded = getUnboundedVars( letted.value );
-            if( unbounded.size === 0 ) {
-                // if closed
-                // handle as hoisted
+            let entryFuncsForRec: Set<IRTerm> | undefined = undefined;
+            let tmp: IRTerm = lca;
+            let lowestOutsideRecursive: IRTerm | undefined = undefined;
+            let seenRecursive = false;
+            while( true )
+            {
+                const tmpParent = tmp.parent;
+                if( !tmpParent ) break;
+                if(
+                    tmpParent instanceof IRCase
+                    && tmp !== tmpParent.constrTerm
+                    && (
+                        !isOnlyNonFailingBranch( tmpParent, tmp )
+                        || (
+                            seenRecursive
+                            && !( tmp instanceof IRFunc )
+                            && (
+                                tmpParent.continuations.length > 1
+                                || !isSafeToEagerlyEvaluate( tmpParent.constrTerm, 48 )
+                            )
+                            && !hasEnclosingReusableScope(
+                                tmpParent,
+                                maxScope,
+                                entryFuncsForRec ?? ( entryFuncsForRec = collectEntryFuncs( term ) )
+                            )
+                        )
+                    )
+                ) {
+                    if( seenRecursive && lowestOutsideRecursive === undefined )
+                    {
+                        lowestOutsideRecursive = tmp;
+                    }
+                    break;
+                }
+                tmp = tmpParent as unknown as IRTerm;
+                if( tmp instanceof IRRecursive ) {
+                    seenRecursive = true;
+                    if( tmp.params.some( p => unbounded.has( p ) ) ) break;
+                    lca = tmp;
+                    lowestOutsideRecursive = undefined;
+                    continue;
+                }
+                if( tmp instanceof IRDelayed ) {
+                    lca = tmp;
+                    if( seenRecursive && lowestOutsideRecursive === undefined ) lowestOutsideRecursive = tmp;
+                    continue;
+                }
+                if( tmp instanceof IRFunc ) {
+                    if( tmp.params.some( p => unbounded.has( p ) ) ) {
+                        break;
+                    }
+                    lca = tmp;
+                    if( seenRecursive && lowestOutsideRecursive === undefined ) lowestOutsideRecursive = tmp;
+                }
+            }
+            if( lowestOutsideRecursive !== undefined )
+            {
+                lca = lowestOutsideRecursive;
+            }
+            else if( unbounded.size === 0 && !seenRecursive )
+            {
                 for( const ref of sameLettedRefs ) {
                     _modifyChildFromTo(
                         ref.parent,
@@ -389,53 +448,10 @@ export function handleLettedAndReturnRoot( term: IRTerm ): IRTerm
                         term
                     ),
                     letted.value,
-                ) 
+                );
                 process.env.PEBBLE_DBG_ALL && console.error( "[pop]   -> closed-single-ref-hoist" );
                 continue;
             }
-            // else find highest common ancestor where all unbounded vars are defined
-
-            // OPTIMIZATION:
-            // TODO:
-            // only hoist outside the highest, but fully defined, IRRecursive
-            // and NOT the highest overall
-            // otherwise we risk paying for introducing stuff we don't use
-            let tmp: IRTerm = lca;
-            // let lowestOutsideRecursive: IRTerm = lca;
-            while( true )
-            {
-                const tmpParent = tmp.parent;
-                if( !tmpParent ) break;
-                // NEVER climb OUT of a `Case` branch (same guard as the
-                // main climb below): dispatch branches are bare terms and
-                // only the selected one evaluates — escaping the branch
-                // makes this letted run in EVERY arm. This path skipped
-                // the guard, so a single-ref redeemer-field extractor
-                // inside a method's loop climbed past the method dispatch
-                // and crashed FOREIGN arms (masterpiece BUG 23:
-                // `unListData :: not a data list` in an untouched method).
-                if(
-                    tmpParent instanceof IRCase
-                    && tmp !== tmpParent.constrTerm
-                    && !isOnlyNonFailingBranch( tmpParent, tmp )
-                ) break;
-                tmp = tmpParent as unknown as IRTerm;
-                if( tmp instanceof IRDelayed ) {
-                    lca = tmp;
-                    // lowestOutsideRecursive = tmp;
-                    continue;
-                }
-                if( tmp instanceof IRFunc || tmp instanceof IRRecursive ) {
-                    if( tmp.params.some( p => unbounded.has( p ) ) ) {
-                        // some parameter is defined here
-                        // so we stop
-                        break;
-                    }
-                    else lca = tmp;
-                    // else lowestOutsideRecursive = tmp;
-                }
-            }
-            // lca = lowestOutsideRecursive;
         }
 
 
@@ -530,6 +546,7 @@ export function handleLettedAndReturnRoot( term: IRTerm ): IRTerm
                 // Descend through nested crossings until the group's refs
                 // no longer all cross a deeper branch, and bind there.
                 const isPartialValue = !isSafeToEagerlyEvaluate( letted.value );
+                const isPartialOrExpensive = isPartialValue || containsExpensiveWork( letted.value );
                 const work: { root: IRTerm, refs: IRLetted[] }[] =
                     [ ...branchGroups ].map( ([ branch, refs ]) => ({ root: branch, refs }) );
                 while( work.length > 0 )
@@ -547,7 +564,21 @@ export function handleLettedAndReturnRoot( term: IRTerm ): IRTerm
                         {
                             const p = cur.parent;
                             if( !p ) break;
-                            if( p instanceof IRCase && cur !== ( p as IRCase ).constrTerm && !isOnlyNonFailingBranch( p, cur ) )
+                            if(
+                                p instanceof IRCase
+                                && cur !== ( p as IRCase ).constrTerm
+                                && (
+                                    !isOnlyNonFailingBranch( p, cur )
+                                    || (
+                                        !( cur instanceof IRFunc )
+                                        && isPartialOrExpensive
+                                        && (
+                                            p.continuations.length > 1
+                                            || !isSafeToEagerlyEvaluate( p.constrTerm, 48 )
+                                        )
+                                    )
+                                )
+                            )
                                 found = cur;
                             cur = p as unknown as IRTerm;
                         }
@@ -638,6 +669,8 @@ export function handleLettedAndReturnRoot( term: IRTerm ): IRTerm
             const floatUnbounded = canFloatOutOfLambda
                 ? getUnboundedVars( letted.value )
                 : undefined;
+            let entryFuncs: Set<IRTerm> | undefined = undefined;
+            let partialOrExpensive: boolean | undefined = undefined;
             let chosen: IRTerm | undefined = undefined;
             let cur: IRTerm | undefined = lca;
             while( cur )
@@ -655,11 +688,53 @@ export function handleLettedAndReturnRoot( term: IRTerm ): IRTerm
                 if(
                     curParent instanceof IRCase
                     && cur !== curParent.constrTerm
-                    && !isOnlyNonFailingBranch( curParent, cur )
                 )
                 {
-                    if( chosen === undefined ) caseBranchOwner = curParent;
-                    break;
+                    if( !isOnlyNonFailingBranch( curParent, cur ) )
+                    {
+                        if( chosen === undefined ) caseBranchOwner = curParent;
+                        break;
+                    }
+                    // A single-non-failing-branch `IRCase` (an `assert cond;`,
+                    // or the continuation of a non-terminating `if`/`match` that
+                    // can fail/trace in its arms) is STILL a guard:
+                    //  1. Never float a partial or expensive post-guard binding
+                    //     ABOVE `curParent` (unless hoisting out of an enclosing loop).
+                    //  2. On the once-evaluated entrypoint spine (no enclosing
+                    //     reusable helper or loop above `curParent`), also stop
+                    //     pure/hoisted bindings right inside `cur` so early-failing
+                    //     guards never pay startup cost for unused post-guard helpers.
+                    const isFailingGuard =
+                        !( cur instanceof IRFunc )
+                        && (
+                            curParent.continuations.length > 1
+                            || !isSafeToEagerlyEvaluate( curParent.constrTerm, 48 )
+                        );
+                    if( isFailingGuard )
+                    {
+                        const stopPartial =
+                            chosen === undefined
+                            && (
+                                partialOrExpensive ?? (
+                                    partialOrExpensive =
+                                        !isSafeToEagerlyEvaluate( letted.value )
+                                        || containsExpensiveWork( letted.value )
+                                )
+                            )
+                            && !hasEnclosingRecursiveBetween( curParent, maxScope );
+                        const stopEntrySpine =
+                            !hasEnclosingReusableScope(
+                                curParent,
+                                maxScope,
+                                entryFuncs ?? ( entryFuncs = collectEntryFuncs( term ) )
+                            );
+                        if( stopPartial || stopEntrySpine )
+                        {
+                            chosen = undefined;
+                            caseBranchOwner = curParent;
+                            break;
+                        }
+                    }
                 }
                 cur = ( curParent as IRTerm | undefined ) ?? undefined;
             }
@@ -1025,6 +1100,97 @@ function someParentIsRecursive( term: IRTerm ): boolean
     while( parent = term.parent! ) {
         if( parent instanceof IRRecursive ) return true;
         term = parent;
+    }
+    return false;
+}
+
+function hasEnclosingRecursiveBetween( term: IRTerm, stopAt: IRTerm | undefined ): boolean
+{
+    let cur: IRTerm | undefined = term;
+    while( cur && cur !== stopAt )
+    {
+        const p: IRParentTerm | undefined = cur.parent;
+        if( !p ) return false;
+        if( p instanceof IRRecursive ) return true;
+        cur = p as IRTerm;
+    }
+    return false;
+}
+
+/**
+ * Collect the once-evaluated entrypoint `IRFunc`s reachable down the root
+ * let-spine (without entering reusable helper closures or branches).
+ */
+function collectEntryFuncs( root: IRTerm ): Set<IRTerm>
+{
+    const entryFuncs = new Set<IRTerm>();
+    let cur: IRTerm | undefined = root;
+    while( cur )
+    {
+        if( cur instanceof IRFunc )
+        {
+            entryFuncs.add( cur );
+            cur = cur.body;
+            continue;
+        }
+        if(
+            cur instanceof IRCase
+            && cur.continuations.length === 1
+            && cur.continuations[0] instanceof IRFunc
+        ) {
+            entryFuncs.add( cur.continuations[0] );
+            cur = cur.continuations[0].body;
+            continue;
+        }
+        if( cur instanceof IRApp )
+        {
+            let head: IRTerm = cur;
+            let nApps = 0;
+            while( head instanceof IRApp )
+            {
+                head = head.fn;
+                nApps++;
+            }
+            if( head instanceof IRFunc )
+            {
+                entryFuncs.add( head );
+                cur = head.body;
+                continue;
+            }
+        }
+        break;
+    }
+    return entryFuncs;
+}
+
+/**
+ * `true` if any enclosing `IRRecursive`, `IRDelayed`, or non-entry reusable
+ * `IRFunc` lies strictly between `term` and `stopAt`.
+ */
+function hasEnclosingReusableScope(
+    term: IRTerm,
+    stopAt: IRTerm | undefined,
+    entryFuncs: ReadonlySet<IRTerm>
+): boolean
+{
+    let cur: IRTerm | undefined = term;
+    while( cur && cur !== stopAt )
+    {
+        const p: IRParentTerm | undefined = cur.parent;
+        if( !p ) return false;
+        if( p instanceof IRRecursive || p instanceof IRDelayed ) return true;
+        if( p instanceof IRFunc && !entryFuncs.has( p ) )
+        {
+            // Single-shot `IRCase` continuation or immediate let-lambda runs at most once.
+            const isSingleShotCaseCont =
+                p.parent instanceof IRCase
+                && p.parent.constrTerm !== p;
+            const isImmediateLetLam =
+                p.parent instanceof IRApp
+                && p.parent.fn === p;
+            if( !isSingleShotCaseCont && !isImmediateLetLam ) return true;
+        }
+        cur = p as IRTerm;
     }
     return false;
 }

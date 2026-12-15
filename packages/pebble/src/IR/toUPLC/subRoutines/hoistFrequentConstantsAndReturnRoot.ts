@@ -2,11 +2,16 @@ import { IRApp } from "../../IRNodes/IRApp";
 import { IRCase } from "../../IRNodes/IRCase";
 import { IRConst } from "../../IRNodes/IRConst";
 import { IRConstr } from "../../IRNodes/IRConstr";
+import { IRDelayed } from "../../IRNodes/IRDelayed";
 import { IRFunc } from "../../IRNodes/IRFunc";
+import { IRNative } from "../../IRNodes/IRNative";
+import { IRNativeTag } from "../../IRNodes/IRNative/IRNativeTag";
+import { IRRecursive } from "../../IRNodes/IRRecursive";
 import { IRVar } from "../../IRNodes/IRVar";
 import { IRTerm } from "../../IRTerm";
 import { _modifyChildFromTo } from "../_internal/_modifyChildFromTo";
 import { hasTracePoints } from "../_internal/builtinInfo";
+import { lowestCommonAncestor } from "../_internal/lowestCommonAncestor";
 
 /**
  * Exact flat bit-length estimate for a UPLC integer or bytestring constant.
@@ -82,6 +87,92 @@ const MIN_SAVING_BITS = 12;
 const VAR_BITS_1B = 12;
 const BIND_OVERHEAD_BITS = 8;
 
+function isTraceMessageConst( c: IRConst ): boolean
+{
+    // Recognizes `trace(msg, body)` or `trace(decodeUtf8(msg), body)` where `msg`
+    // is a cold error/trace literal.
+    let cur: IRTerm = c;
+    if(
+        cur.parent instanceof IRApp
+        && cur.parent.arg === cur
+        && cur.parent.fn instanceof IRNative
+        && cur.parent.fn.tag === IRNativeTag.decodeUtf8
+    ) {
+        cur = cur.parent;
+    }
+    const p = cur.parent;
+    if( p instanceof IRApp && p.arg === cur )
+    {
+        if( p.fn instanceof IRNative && p.fn.tag === IRNativeTag.trace ) return true;
+        // `trace` may already be bound to an outer forced-builtin var, e.g. `((v_trace msg) body)`
+        // where `body` is `error` (or `delay error`).
+        if(
+            p.parent instanceof IRApp
+            && p.parent.fn === p
+            && p.fn instanceof IRVar
+        ) {
+            const sib = p.parent.arg;
+            if( sib.constructor.name === "IRError" ) return true;
+            if( sib instanceof IRDelayed && sib.delayed.constructor.name === "IRError" ) return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Find the deepest `IRCase` branch strictly inside `region` that dominates all
+ * `nodes` without entering any `IRRecursive`, `IRDelayed`, or reusable `IRFunc`.
+ * Returns `undefined` when `nodes` span the top of `region` itself (so `region`
+ * is the placement root).
+ */
+function findDominatorBranch( region: IRTerm, nodes: readonly IRConst[] ): IRTerm | undefined
+{
+    if( nodes.length === 0 ) return undefined;
+    let lca: IRTerm | undefined = nodes[0];
+    for( let i = 1; i < nodes.length; i++ )
+    {
+        if( !lca || lca === region ) return undefined;
+        lca = lowestCommonAncestor( lca, nodes[i], region );
+    }
+    if( !lca || lca === region ) return undefined;
+
+    // Climb from `lca` up to `region`, recording the highest `IRCase` branch
+    // whose ancestors up to `region` do NOT include any loop/reusable closure.
+    const chain: IRTerm[] = [];
+    let cur: IRTerm | undefined = lca;
+    while( cur && cur !== region )
+    {
+        chain.push( cur );
+        cur = cur.parent as IRTerm | undefined;
+    }
+    if( cur !== region ) return undefined;
+
+    // Walk top-down from just below `region` towards `lca`. Stop before entering
+    // any `IRRecursive`, `IRDelayed`, or non-single-shot `IRFunc` (other than the
+    // outermost entry lambda chain).
+    let bestBranch: IRTerm | undefined = undefined;
+    let passedBranch = false;
+    for( let i = chain.length - 1; i >= 0; i-- )
+    {
+        const n = chain[i];
+        const p = n.parent;
+        if( n instanceof IRRecursive || n instanceof IRDelayed ) break;
+        if( n instanceof IRFunc )
+        {
+            const isSingleShotCaseCont = p instanceof IRCase && p.constrTerm !== n;
+            const isImmediateLetLam = p instanceof IRApp && p.fn === n;
+            const isEntryChain = !passedBranch && ( p === region || p instanceof IRFunc || isImmediateLetLam || isSingleShotCaseCont );
+            if( !isEntryChain && !isSingleShotCaseCont && !isImmediateLetLam ) break;
+        }
+        if( p instanceof IRCase && p.constrTerm !== n && !( n instanceof IRFunc ) )
+        {
+            bestBranch = n;
+            passedBranch = true;
+        }
+    }
+    return bestBranch;
+}
+
 function hoistInRegion( region: IRTerm, mode: "local_small" | "global_all" ): IRTerm
 {
     if( region instanceof IRConst || region instanceof IRVar ) return region;
@@ -111,7 +202,7 @@ function hoistInRegion( region: IRTerm, mode: "local_small" | "global_all" ): IR
         for( const c of t.children() ) stack.push( c );
     }
 
-    const toHoist: Array<{ sym: symbol; val: IRConst; nodes: IRConst[]; saving: number }> = [];
+    const toHoist: Array<{ sym: symbol; val: IRConst; nodes: IRConst[]; saving: number; targetBranch: IRTerm | undefined }> = [];
     for( const { sample, bits, nodes } of groups.values() )
     {
         if( nodes.length < 2 ) continue;
@@ -130,12 +221,24 @@ function hoistInRegion( region: IRTerm, mode: "local_small" | "global_all" ): IR
                 ? ( mode === "local_small" ? 12 : 42 )
                 : ( bits <= 26 ? 16 : MIN_SAVING_BITS );
         if( saving < minSaving ) continue;
+
+        const targetBranch = mode === "global_all" ? findDominatorBranch( region, nodes ) : undefined;
+        // Never hoist cold error-only trace strings to the global root when they
+        // only appear twice: saving ~25 bytes at the cost of 3 CEK steps on every
+        // accepting run is a bad trade (still hoist when >= 3 uses or inside a branch).
+        if(
+            targetBranch === undefined
+            && nodes.length <= 2
+            && nodes.every( isTraceMessageConst )
+        ) continue;
+
         const sym = Symbol( typeof sample.value === "bigint" ? `c_${sample.value}` : "cbs" );
         toHoist.push({
             sym,
             val: sample.clone() as IRConst,
             nodes,
-            saving
+            saving,
+            targetBranch
         });
     }
 
@@ -143,20 +246,50 @@ function hoistInRegion( region: IRTerm, mode: "local_small" | "global_all" ): IR
 
     toHoist.sort( ( a, b ) => b.saving - a.saving );
 
-    for( const { sym, nodes } of toHoist )
+    // Group branch-local hoists by their dominator branch so multiple constants
+    // targeting the same branch wrap it cleanly in order.
+    const rootHoists: typeof toHoist = [];
+    const branchHoists = new Map<IRTerm, typeof toHoist>();
+    for( const h of toHoist )
     {
-        for( const n of nodes )
+        for( const n of h.nodes )
         {
-            if( n.parent ) _modifyChildFromTo( n.parent, n, new IRVar( sym ) );
+            if( n.parent ) _modifyChildFromTo( n.parent, n, new IRVar( h.sym ) );
+        }
+        if( h.targetBranch && h.targetBranch.parent )
+        {
+            const arr = branchHoists.get( h.targetBranch ) ?? [];
+            arr.push( h );
+            branchHoists.set( h.targetBranch, arr );
+        }
+        else
+        {
+            rootHoists.push( h );
         }
     }
 
+    for( const [ branch, list ] of branchHoists )
+    {
+        const parent = branch.parent;
+        if( !parent ) continue;
+        // Replace branch with a temporary placeholder-free wrapped chain
+        let wrappedBranch: IRTerm = branch;
+        for( let i = list.length - 1; i >= 0; i-- )
+        {
+            wrappedBranch = new IRApp(
+                new IRFunc( [ list[i].sym ], wrappedBranch ),
+                list[i].val
+            );
+        }
+        _modifyChildFromTo( parent, branch, wrappedBranch );
+    }
+
     let wrapped: IRTerm = region;
-    for( let i = toHoist.length - 1; i >= 0; i-- )
+    for( let i = rootHoists.length - 1; i >= 0; i-- )
     {
         wrapped = new IRApp(
-            new IRFunc( [ toHoist[i].sym ], wrapped ),
-            toHoist[i].val
+            new IRFunc( [ rootHoists[i].sym ], wrapped ),
+            rootHoists[i].val
         );
     }
     return wrapped;

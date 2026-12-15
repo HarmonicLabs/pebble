@@ -343,7 +343,12 @@ export function compileIRToUPLC(
     // we need to know where the `IRRecursive` nodes are
     term = handleRootRecursiveTerm( term );
     dbgClosed( term, "handleRootRecursiveTerm" );
-    // if( options.delayHoists ) replaceHoistedWithLetted( term );
+    if( options.delayHoists )
+    {
+        replaceHoistedWithLetted( term );
+        term = handleLettedAndReturnRoot( term );
+        dbgClosed( term, "handleRootRecursiveTerm:delayHoists" );
+    }
 
     // handle new hoisted terms
     term = handleHoistedAndReturnRoot( term )
