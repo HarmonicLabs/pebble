@@ -4,8 +4,27 @@ All notable changes to the **pebble compiler** (`@harmoniclabs/pebble`) are docu
 
 ## Unreleased
 
+### Optimizations
+
+- **Prologue sinking & branch-local placement (`handleLetted`, `hoistPartialBuiltins`, `hoistFrequentConstants`, `compileIRToUPLC`).**
+  Stopped floating closed recursive-scope bindings and entrypoint-spine pure bindings above failing `IRCase` guards, required single-path `maxPathCount >= 3` before globally hoisting partial builtins outside loops/helpers, enabled post-`handleRootRecursiveTerm` `delayHoists` sinking of recursive combinators into the branch that uses them, skipped hoisting 2-use error-only trace strings, and wrapped hoisted constants at their dominating `IRCase` branch.
+- **Post-guard placement for partial and expensive bindings (`handleLetted`).**
+  Stopped partial or expensive post-guard `IRLetted` bindings from floating above single-non-failing-branch `IRCase` guards in both the main LCA climb and per-branch `branchGroups` descent (with bounded `isSafeToEagerlyEvaluate` scrutinee checks), preventing unused or failing post-guard work from running before earlier `assert`/`if` guards.
+- **Shared `tailList` spines for Data structs (`ExpressifyCtx`, `TirCaseExpr`).**
+  Replaced quadratic independent `dropList(i, fields)` field extractions with shared `O(maxIdx)` chained `tailList` spines across single- and multi-constructor Data structs and `match` arms.
+- **Trace-free `force(delay(x)) -> x` cancellation (`inlineSingleUseLetBindingsAndReturnRoot`).**
+  Eliminated redundant `IRForced(IRDelayed(x))` pairs when neither node carries trace metadata.
+
 ### Fixes
 
+- **Preserve CBV strictness in `inlineSingleUseLetBindings` and `loopResultIsForced`.**
+  Prevented impure single-use let bindings from sinking into multi-branch `IRCase` continuations or conditional `IRDelayed` thunks, fixed `everyWayReads` continuation flow through non-terminating `if`/`match`/blocks (with `getNodeVarNames` memoization) so `void v;` forces fallible bindings before conditional branches, and unwrapped `IRFunc` branch continuations in `isSafeToEagerlyEvaluate` so failing multi-field `IRCase` arms are not misclassified as total.
+- **Fix callee type-hint forwarding, optional `??` chaining, and `optionalsAsSop` nesting (`_compileCallExpr`, `_compileOptionalDefaultExpr`, `_compileDataEncodedConcreteType`).**
+  Stopped forwarding call return `typeHint`s into callee compilation (preserving thunk/higher-order callee signatures), propagated optional contextual hints into the right-hand side of `??`, and honored `optionalsAsSop` on `T?` / `Optional<T>` while keeping `Optional` elements inside `List`/`LinearMap` data-encoded.
+- **Preserve `is`-narrowed types on local `const` field accesses (`expressifyVars`).**
+  Retained pre-expressify narrowed single-constructor struct types when lowering `TirPropAccessExpr` on `TirLettedExpr` bindings.
+- **Backtrack `_visitedSops` during shared SoP `fromData`/`toData` lowering (`TirFromDataExpr`, `TirToDataExpr`).**
+  Used `try`/`finally` when tracking `_visitedSops` so non-recursive runtime structs referenced from multiple fields or variants are not falsely rejected as recursive.
 - **Evaluate struct `const`/`let` call initializers once (`PEBBLE_BUGS 97`).**
   Built single-constructor data-struct field extractors on the declared letted variable rather than duplicating `stmt.initExpr`, and shared struct-literal field values (`ExpressifyCtx.shareStructLiteralFields`), preventing double evaluation when both a field and the struct value itself are used.
 - **Prevent wrong code in nested loops and shadowing lambdas (`PEBBLE_BUGS 92, 93`).**
