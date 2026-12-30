@@ -35,9 +35,10 @@
 import { _ir_apps, IRApp } from "../../IRNodes/IRApp";
 import { IRCase } from "../../IRNodes/IRCase";
 import { IRConst } from "../../IRNodes/IRConst";
+import { IRConstr } from "../../IRNodes/IRConstr";
 import { IRDelayed } from "../../IRNodes/IRDelayed";
 import { IRError } from "../../IRNodes/IRError";
-import { failRangeOfDropped, irMeta } from "../../sourceMap/irRanges";
+import { failRangeOfDropped, inheritRange, irMeta } from "../../sourceMap/irRanges";
 import { prependTracePoints, tracePointsOfDropped } from "../../sourceMap/irTraces";
 import { IRForced } from "../../IRNodes/IRForced";
 import { IRHoisted } from "../../IRNodes/IRHoisted";
@@ -431,10 +432,34 @@ function simplifyCaseChainsAndReturnRoot(
                 {
                     if( tail instanceof IRError && !( irMeta( tail ).tracePoints?.length ) ) break;
                     const nxt = matchEqIntCase( tail );
-                    if( !nxt || nxt.scrutKey !== first.scrutKey ) { ok = false; break; }
-                    const idx = Number( nxt.value );
-                    if( !branches.has( idx ) ) branches.set( idx, nxt.thenBranch );
-                    tail = nxt.elseBranch;
+                    if( nxt && nxt.scrutKey === first.scrutKey )
+                    {
+                        const idx = Number( nxt.value );
+                        if( !branches.has( idx ) ) branches.set( idx, nxt.thenBranch );
+                        tail = nxt.elseBranch;
+                        continue;
+                    }
+                    // Also merge into an already-lowered `IRCase(scrut, [...])` on the same
+                    // integer scrutinee (e.g. when an inner `x == 1` branch lowered first).
+                    if(
+                        tail instanceof IRCase
+                        && !( irMeta( tail ).tracePoints?.length )
+                        && tail.continuations.length > 0
+                    ) {
+                        const tailScrut = scrutKeyAndTerm( tail.constrTerm );
+                        if( tailScrut && tailScrut.key === first.scrutKey )
+                        {
+                            for( let i = 0; i < tail.continuations.length; i++ )
+                            {
+                                const br = tail.continuations[i]!;
+                                if( br instanceof IRError && !( irMeta( br ).tracePoints?.length ) ) continue;
+                                if( !branches.has( i ) ) branches.set( i, br );
+                            }
+                            break;
+                        }
+                    }
+                    ok = false;
+                    break;
                 }
                 if( ok && branches.size >= 2 )
                 {
@@ -454,6 +479,40 @@ function simplifyCaseChainsAndReturnRoot(
                         continue;
                     }
                 }
+                else if( ok && branches.size === 1 )
+                {
+                    const b0 = branches.get( 0 );
+                    const b1 = branches.get( 1 );
+                    if( b0 )
+                    {
+                        const intCase = new IRCase( first.scrutTerm.clone(), [ b0.clone() ] );
+                        replaceNode( current, intCase );
+                        continue;
+                    }
+                    if( b1 )
+                    {
+                        const intCase = new IRCase( first.scrutTerm.clone(), [ new IRError(), b1.clone() ] );
+                        replaceNode( current, intCase );
+                        continue;
+                    }
+                }
+            }
+
+            // 3. Void `case scrut [unit]` leaf pushdown:
+            //    When every non-error return leaf of `scrut` (through `IRCase` and `let`
+            //    spines) is a trace-free `IRConstr(0, [])`, replace each `IRConstr(0, [])`
+            //    leaf with `(con unit ())` and eliminate the outer `case ... [unit]`.
+            if(
+                current.continuations.length === 1
+                && current.continuations[0] instanceof IRConst
+                && current.continuations[0].value === undefined
+                && !( irMeta( current ).tracePoints?.length )
+                && !( irMeta( current.continuations[0] ).tracePoints?.length )
+                && canPushUnitIntoConstr0Leaves( current.constrTerm )
+            ) {
+                const pushed = pushUnitIntoConstr0Leaves( current.constrTerm );
+                replaceNode( current, pushed );
+                continue;
             }
         }
 
@@ -462,4 +521,77 @@ function simplifyCaseChainsAndReturnRoot(
     }
 
     return root;
+}
+
+function canPushUnitIntoConstr0Leaves( term: IRTerm ): boolean
+{
+    let hasLeaf = false;
+    const stack: IRTerm[] = [ term ];
+    while( stack.length > 0 )
+    {
+        const t = stack.pop()!;
+        if( t instanceof IRError ) continue;
+        if( t instanceof IRConstr )
+        {
+            if( Number( t.index ) !== 0 || t.fields.length !== 0 || irMeta( t ).tracePoints?.length )
+            {
+                return false;
+            }
+            hasLeaf = true;
+            continue;
+        }
+        if( t instanceof IRCase )
+        {
+            if( t.continuations.length === 0 ) return false;
+            for( let i = 0; i < t.continuations.length; i++ )
+            {
+                const c = t.continuations[i];
+                if( c instanceof IRFunc ) stack.push( c.body );
+                else stack.push( c );
+            }
+            continue;
+        }
+        if( t instanceof IRApp && t.fn instanceof IRFunc && t.fn.params.length === 1 )
+        {
+            stack.push( t.fn.body );
+            continue;
+        }
+        return false;
+    }
+    return hasLeaf;
+}
+
+function pushUnitIntoConstr0Leaves( root: IRTerm ): IRTerm
+{
+    let out = root;
+    const stack: IRTerm[] = [ root ];
+    while( stack.length > 0 )
+    {
+        const t = stack.pop()!;
+        if( t instanceof IRError ) continue;
+        if( t instanceof IRConstr )
+        {
+            const unitLeaf = IRConst.unit;
+            inheritRange( unitLeaf, t );
+            if( t === out ) out = unitLeaf;
+            else if( t.parent ) _modifyChildFromTo( t.parent, t, unitLeaf );
+            continue;
+        }
+        if( t instanceof IRCase )
+        {
+            for( let i = 0; i < t.continuations.length; i++ )
+            {
+                const c = t.continuations[i];
+                if( c instanceof IRFunc ) stack.push( c.body );
+                else stack.push( c );
+            }
+            continue;
+        }
+        if( t instanceof IRApp && t.fn instanceof IRFunc && t.fn.params.length === 1 )
+        {
+            stack.push( t.fn.body );
+            continue;
+        }
+    }
+    return out;
 }

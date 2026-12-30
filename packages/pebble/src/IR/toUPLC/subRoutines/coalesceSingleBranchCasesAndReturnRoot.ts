@@ -232,7 +232,7 @@ function eliminateDeadSingleBranchCases( root: IRTerm ): { root: IRTerm; changed
     const { knownConstr0Vars, knownConstr0Fns } = collectKnownConstr0Info( root );
     let changed = false;
 
-    function walk( node: IRTerm, matchedVars: ReadonlySet<symbol> ): IRTerm
+    function walk( node: IRTerm, matchedVars: ReadonlyMap<symbol, number> ): IRTerm
     {
         if(
             node instanceof IRCase
@@ -245,8 +245,16 @@ function eliminateDeadSingleBranchCases( root: IRTerm ): { root: IRTerm; changed
             const paramSet = new Set<symbol>( cont.params );
 
             const scrutIsKnownConstr0 =
-                ( scrut instanceof IRVar && ( knownConstr0Vars.has( scrut.name ) || matchedVars.has( scrut.name ) ) )
-                || ( scrut instanceof IRConstr && Number( scrut.index ) === 0 && isPureSimpleTerm( scrut ) );
+                ( scrut instanceof IRVar && (
+                    knownConstr0Vars.has( scrut.name )
+                    || matchedVars.get( scrut.name ) === cont.params.length
+                ) )
+                || (
+                    scrut instanceof IRConstr
+                    && Number( scrut.index ) === 0
+                    && scrut.fields.length === cont.params.length
+                    && isPureSimpleTerm( scrut )
+                );
 
             if( scrutIsKnownConstr0 && !referencesAnySym( cont.body, paramSet ) )
             {
@@ -262,8 +270,8 @@ function eliminateDeadSingleBranchCases( root: IRTerm ): { root: IRTerm; changed
             let nextMatched = matchedVars;
             if( newScrut instanceof IRVar )
             {
-                const s = new Set<symbol>( matchedVars );
-                s.add( newScrut.name );
+                const s = new Map<symbol, number>( matchedVars );
+                s.set( newScrut.name, cont.params.length );
                 nextMatched = s;
             }
             const newBody = walk( cont.body, nextMatched );
@@ -281,7 +289,7 @@ function eliminateDeadSingleBranchCases( root: IRTerm ): { root: IRTerm; changed
         return node;
     }
 
-    const out = walk( root, new Set<symbol>() );
+    const out = walk( root, new Map<symbol, number>() );
     if( out !== root ) out.parent = undefined;
     return { root: out, changed };
 }

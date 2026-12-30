@@ -2,6 +2,7 @@ import { IRApp } from "../../IRNodes/IRApp";
 import { IRCase } from "../../IRNodes/IRCase";
 import { IRConst } from "../../IRNodes/IRConst";
 import { IRConstr } from "../../IRNodes/IRConstr";
+import { IRForced } from "../../IRNodes/IRForced";
 import { IRFunc } from "../../IRNodes/IRFunc";
 import { IRHoisted } from "../../IRNodes/IRHoisted";
 import { IRLetted } from "../../IRNodes/IRLetted";
@@ -286,6 +287,17 @@ const pureNativeArity: ReadonlyMap<IRNativeTag, number> = new Map<IRNativeTag, n
     [ IRNativeTag.bData, 1 ],
     [ IRNativeTag.unIData, 1 ],
     [ IRNativeTag.iData, 1 ],
+    [ IRNativeTag.headList, 1 ],
+    [ IRNativeTag.tailList, 1 ],
+    [ IRNativeTag.nullList, 1 ],
+    [ IRNativeTag.mkCons, 2 ],
+    [ IRNativeTag.dropList, 2 ],
+    [ IRNativeTag.unConstrData, 1 ],
+    [ IRNativeTag.unListData, 1 ],
+    [ IRNativeTag.unMapData, 1 ],
+    [ IRNativeTag.constrData, 2 ],
+    [ IRNativeTag.listData, 1 ],
+    [ IRNativeTag.mapData, 1 ],
 ]);
 
 /**
@@ -432,6 +444,10 @@ function remainingPureArity( t: IRTerm, knownArities: ReadonlyMap<symbol, number
         {
             head = head instanceof IRHoisted ? head.hoisted : head.value;
         }
+    }
+    while( head instanceof IRForced )
+    {
+        head = head.forced;
     }
     if( head instanceof IRNative )
     {
