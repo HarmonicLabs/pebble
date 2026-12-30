@@ -108,7 +108,7 @@ function tryWrap( fn: IRFunc ): void
     const leftAlone = new Set<symbol>();
     while( true )
     {
-        const usesByList = collectHeadTailUses( fn.body, new Set( fn.params ) );
+        const usesByList = collectHeadTailUses( fn.body, new Set() );
 
         let listSym: symbol | undefined = undefined;
         let target: IRTerm | undefined = undefined;

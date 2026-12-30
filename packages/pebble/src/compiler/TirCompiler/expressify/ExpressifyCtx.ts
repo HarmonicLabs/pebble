@@ -610,19 +610,40 @@ export class ExpressifyCtx
             const isFieldToIntroduce = fieldsToIntroduce.includes( fieldName )
             if( !hasRest && !isFieldToIntroduce ) continue; // skip unused field
 
-            while( curTailIdx < i )
+            const gap = i - curTailIdx;
+            if( gap >= 3 )
             {
-                curTailIdx++;
+                curTailIdx = i;
                 curTail = this.introduceLettedConstant(
                     getUniqueInternalName(`${varName}_tail_${curTailIdx}`),
                     new TirCallExpr(
-                        TirNativeFunc.tailList( data_t ),
-                        [ curTail ],
+                        TirNativeFunc.dropList( data_t ),
+                        [
+                            new TirLitIntExpr( BigInt( gap ), structExpr.range ),
+                            curTail
+                        ],
                         dataListT,
                         structExpr.range
                     ),
                     structExpr.range
                 );
+            }
+            else
+            {
+                while( curTailIdx < i )
+                {
+                    curTailIdx++;
+                    curTail = this.introduceLettedConstant(
+                        getUniqueInternalName(`${varName}_tail_${curTailIdx}`),
+                        new TirCallExpr(
+                            TirNativeFunc.tailList( data_t ),
+                            [ curTail ],
+                            dataListT,
+                            structExpr.range
+                        ),
+                        structExpr.range
+                    );
+                }
             }
 
             const fieldVarDecl = stmt.fields.get( fieldName );

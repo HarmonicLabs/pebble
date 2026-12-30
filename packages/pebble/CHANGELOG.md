@@ -6,6 +6,8 @@ All notable changes to the **pebble compiler** (`@harmoniclabs/pebble`) are docu
 
 ### Optimizations
 
+- **PV11 `case`-over-constant lowering for pairs/lists, native `dropList`, and void unit pushdown (`lowerPairsAndListsToCaseAndReturnRoot`, `introduceCaseForDualHeadTailAndReturnRoot`, `rewriteNativesAppliedToConstantsAndReturnRoot`, `rewriteToCaseOverConstAndReturnRoot`, `ExpressifyCtx`).**
+  Added a post-`handleLetted` pass lowering `fstPair`/`sndPair` projections and dual/tail `headList`/`tailList` list accesses (tracking lexical aliases of hoisted forced builtins) to PV11 single-branch `case` terms, fixed `introduceCaseForDualHeadTailAndReturnRoot` to also destructure a function's own list parameters, kept the native PV11 `dropList` builtin for constant drops `>= 3` (including sparse Data struct field gaps `>= 3` in `ExpressifyCtx`), extended dense `equalsInteger` lowering to single-value `0`/`1` checks and already-lowered `IRCase` tails, and pushed void `case ... [unit]` continuations directly into `Constr 0 []` return leaves.
 - **Prologue sinking & branch-local placement (`handleLetted`, `hoistPartialBuiltins`, `hoistFrequentConstants`, `compileIRToUPLC`).**
   Stopped floating closed recursive-scope bindings and entrypoint-spine pure bindings above failing `IRCase` guards, required single-path `maxPathCount >= 3` before globally hoisting partial builtins outside loops/helpers, enabled post-`handleRootRecursiveTerm` `delayHoists` sinking of recursive combinators into the branch that uses them, skipped hoisting 2-use error-only trace strings, and wrapped hoisted constants at their dominating `IRCase` branch.
 - **Post-guard placement for partial and expensive bindings (`handleLetted`).**

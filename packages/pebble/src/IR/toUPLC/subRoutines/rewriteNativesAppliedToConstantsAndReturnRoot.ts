@@ -464,13 +464,21 @@ export function rewriteNativesAppliedToConstantsAndReturnRoot( term: IRTerm ): I
                 || typeof fstArg.value === "number"
             )
         ) {
-            const newTerm = restArgs.length >= 1 ? _ir_apps(
-                _compTimeDropN( fstArg.value ),
-                ...(restArgs as [ IRTerm, ...IRTerm[] ]),
-            ) : _compTimeDropN( fstArg.value );
+            const n = typeof fstArg.value === "bigint" ? fstArg.value : BigInt( fstArg.value );
+            // For n in {0, 1, 2}, `_compTimeDropN` (`id`, `tailList`, `tailList . tailList`)
+            // is smaller than the `dropList` builtin call. For n >= 3, keep the native
+            // Plutus V3 / PV11 `dropList` builtin: it runs in O(1) memory, significantly
+            // less CPU, and fewer flat bytes than chaining `tailList` 3+ times.
+            if( n >= BigInt( 0 ) && n <= BigInt( 2 ) )
+            {
+                const newTerm = restArgs.length >= 1 ? _ir_apps(
+                    _compTimeDropN( n ),
+                    ...(restArgs as [ IRTerm, ...IRTerm[] ]),
+                ) : _compTimeDropN( n );
 
-            modifyTermAndPushToReprocess( current, newTerm );
-            continue;
+                modifyTermAndPushToReprocess( current, newTerm );
+                continue;
+            }
         }
 
         // const tsEnsureExhaustiveCheck: never = func;

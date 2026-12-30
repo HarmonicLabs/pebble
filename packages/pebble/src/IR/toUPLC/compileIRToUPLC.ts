@@ -34,6 +34,7 @@ import { eliminateDataRoundTripsAndReturnRoot } from "./subRoutines/eliminateDat
 import { rewriteToCaseOverConstAndReturnRoot } from "./subRoutines/rewriteToCaseOverConstAndReturnRoot";
 import { rewriteHeadTailInCaseConsAndReturnRoot } from "./subRoutines/rewriteHeadTailInCaseConsAndReturnRoot";
 import { introduceCaseForDualHeadTailAndReturnRoot } from "./subRoutines/introduceCaseForDualHeadTailAndReturnRoot";
+import { lowerPairsAndListsToCaseAndReturnRoot } from "./subRoutines/lowerPairsAndListsToCaseAndReturnRoot";
 import { inlineSingleUseLetBindingsAndReturnRoot } from "./subRoutines/inlineSingleUseLetBindingsAndReturnRoot";
 import { coalesceSingleBranchCasesAndReturnRoot } from "./subRoutines/coalesceSingleBranchCasesAndReturnRoot";
 import { _debug_assertClosedIR, onlyHoistedAndLetted, prettyIR, prettyIRJsonStr, prettyIRText } from "../utils";
@@ -409,6 +410,20 @@ export function compileIRToUPLC(
     // inside nested closures are skipped — see the pass for details.
     term = inlineSingleUseLetBindingsAndReturnRoot( term );
     dbgClosed( term, "inlineSingleUseLetBindingsAndReturnRoot" );
+
+    // Post-let PV11 case-over-constant lowering for builtin pairs (`fstPair`/`sndPair`)
+    // and lists (`headList`/`tailList` dual access, case-cons substitution, and
+    // tail-continuation `f(tailList xs)`). Follow with single-use inlining and DCE so
+    // `((λL. case L [...]) rhs)` collapses directly to `case rhs [...]` and dead
+    // hoisted pair/list builtin bindings vanish.
+    term = lowerPairsAndListsToCaseAndReturnRoot( term );
+    dbgClosed( term, "lowerPairsAndListsToCaseAndReturnRoot" );
+
+    term = inlineSingleUseLetBindingsAndReturnRoot( term );
+    dbgClosed( term, "inlineSingleUseLetBindingsAndReturnRoot:postPairListCase" );
+
+    term = removeUnusedVarsAndReturnRoot( term );
+    dbgClosed( term, "removeUnusedVarsAndReturnRoot:postPairListCase" );
 
     // Coalesce repeated single-branch `case` field extractions on the same variable
     // and drop dead single-branch `case` nodes on provably `Constr 0` scrutinees.

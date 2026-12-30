@@ -15,7 +15,8 @@ export function isForcedNativeTag( tag: IRNativeTag ): boolean
         tag === IRNativeTag.chooseData          ||
         tag === IRNativeTag.fstPair             ||
         tag === IRNativeTag.sndPair             ||
-        tag === IRNativeTag.strictChooseList
+        tag === IRNativeTag.strictChooseList    ||
+        tag === IRNativeTag.dropList
     );
 }
 
